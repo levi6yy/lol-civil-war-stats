@@ -1078,6 +1078,57 @@ function attachAccounts(rows) {
   return rows
 }
 
+/**
+ * 优化模型 4.0 的排行榜补充字段：死亡占比、对位经济差、对位伤害差只存在 score_detail，
+ * 这里按同一个分组键聚合平均值（缺失样本不计入分母）。
+ */
+function attachV4Stats(rows, whereSql, whereParams) {
+  if (!rows.length) return rows
+  const detail = all(
+    `SELECT ${GROUP_KEY_SQL} AS group_key, d.score_detail
+     FROM match_details d
+     JOIN matches m ON m.match_id = d.match_id
+     LEFT JOIN players p ON p.player_id = d.player_id
+     ${whereSql}`,
+    whereParams
+  )
+  const agg = {}
+  for (const r of detail) {
+    let d = null
+    try {
+      d = JSON.parse(r.score_detail)
+    } catch (_) {
+      continue
+    }
+    if (!d || !d.dims) continue
+    const g = (agg[r.group_key] = agg[r.group_key] || {})
+    for (const dim of Object.keys(d.dims)) {
+      for (const it of (d.dims[dim] && d.dims[dim].items) || []) {
+        if (it.raw == null || !isFinite(Number(it.raw))) continue
+        const k = it.key
+        g[k] = g[k] || { sum: 0, n: 0 }
+        g[k].sum += Number(it.raw)
+        g[k].n++
+      }
+    }
+  }
+  for (const row of rows) {
+    const g = agg[row.group_key] || {}
+    const avg = (k) => (g[k] && g[k].n ? round(g[k].sum / g[k].n, 2) : null)
+    row.avg_death_share = avg('deathShare')
+    row.avg_lane_gold_diff = avg('laneGoldDiff')
+    row.avg_lane_damage_diff = avg('laneDamageDiff')
+    // 4.0 的参团率与伤害/承伤占比直接从明细取，避免与 3.0 列口径混淆
+    row.v4_damage_ratio = avg('damageRatio')
+    row.v4_tank_ratio = avg('tankRatio')
+    row.v4_participation = avg('participation')
+    row.v4_damage_conversion = avg('damageConversion')
+    row.v4_kda = avg('kda')
+    row.v4_ward_per_min = avg('wardPerMin')
+  }
+  return rows
+}
+
 function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
   const col = METRIC_COLUMNS[metric] || 'avg_score'
   const { sql, params, whereSql, whereParams } = buildGroupQuery(filters)
@@ -1103,6 +1154,7 @@ function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
   attachAccounts(rows)
   attachChampions(rows, whereSql, whereParams)
   attachPositions(rows, whereSql, whereParams)
+  if (currentModelId() === 'optimized') attachV4Stats(rows, whereSql, whereParams)
   return rows.map((r) => ({
     ...r,
     name: r.person_name || displayOf(r.display_name) || r.account_id || r.player_id

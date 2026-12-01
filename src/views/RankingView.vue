@@ -3,6 +3,8 @@
     <div class="page-head">
       <h2 class="page-title">综合排行榜</h2>
       <span class="page-desc">按任意指标排序，可按位置与赛季筛选，点击选手查看英雄池</span>
+      <el-tag v-if="isOpt" size="small" type="warning" effect="plain">当前：优化模型 4.0 · 关键数据为 9 项指标</el-tag>
+      <el-tag v-else size="small" effect="plain">当前：默认模型 3.0 · 关键数据为四维口径</el-tag>
     </div>
 
     <div class="page-body">
@@ -128,32 +130,69 @@
               <span v-else class="muted">—</span>
             </template>
           </el-table-column>
-          <el-table-column label="场均KDA" width="86" align="center">
-            <template #default="{ row }">{{ fmt(row.avg_kda, 2) }}</template>
-          </el-table-column>
-          <el-table-column label="击杀/死亡/助攻" width="126" align="center">
-            <template #default="{ row }">
-              <span class="mono">{{ fmt(row.avg_kills, 1) }}/{{ fmt(row.avg_deaths, 1) }}/{{ fmt(row.avg_assists, 1) }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="场均伤害" width="92" align="center">
-            <template #default="{ row }">{{ kNumber(row.avg_damage) }}</template>
-          </el-table-column>
-          <el-table-column label="场均承伤" width="92" align="center">
-            <template #default="{ row }">{{ kNumber(row.avg_tank) }}</template>
-          </el-table-column>
-          <el-table-column label="场均经济" width="92" align="center">
-            <template #default="{ row }">{{ kNumber(row.avg_gold) }}</template>
-          </el-table-column>
-          <el-table-column label="场均参团" width="86" align="center">
-            <template #default="{ row }">{{ pct(row.avg_participation) }}</template>
-          </el-table-column>
-          <el-table-column label="伤转率" width="82" align="center">
-            <template #default="{ row }">{{ fmt(row.avg_damage_conversion, 2) }}</template>
-          </el-table-column>
-          <el-table-column label="承伤差" width="90" align="center">
-            <template #default="{ row }">{{ fmt(row.avg_tank_conversion, 2) }}</template>
-          </el-table-column>
+          <!-- 默认模型 3.0：按四维口径展示 -->
+          <template v-if="!isOpt">
+            <el-table-column label="场均KDA" width="86" align="center">
+              <template #default="{ row }">{{ fmt(row.avg_kda, 2) }}</template>
+            </el-table-column>
+            <el-table-column label="击杀/死亡/助攻" width="126" align="center">
+              <template #default="{ row }">
+                <span class="mono">{{ fmt(row.avg_kills, 1) }}/{{ fmt(row.avg_deaths, 1) }}/{{ fmt(row.avg_assists, 1) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="场均伤害" width="92" align="center">
+              <template #default="{ row }">{{ kNumber(row.avg_damage) }}</template>
+            </el-table-column>
+            <el-table-column label="场均承伤" width="92" align="center">
+              <template #default="{ row }">{{ kNumber(row.avg_tank) }}</template>
+            </el-table-column>
+            <el-table-column label="场均经济" width="92" align="center">
+              <template #default="{ row }">{{ kNumber(row.avg_gold) }}</template>
+            </el-table-column>
+            <el-table-column label="场均参团" width="86" align="center">
+              <template #default="{ row }">{{ pct(row.avg_participation) }}</template>
+            </el-table-column>
+            <el-table-column label="伤转率" width="82" align="center">
+              <template #default="{ row }">{{ fmt(row.avg_damage_conversion, 2) }}</template>
+            </el-table-column>
+            <el-table-column label="承伤差" width="90" align="center">
+              <template #default="{ row }">{{ fmt(row.avg_tank_conversion, 2) }}</template>
+            </el-table-column>
+          </template>
+          <!-- 优化模型 4.0：9 项指标里最能说明水平的关键数据 -->
+          <template v-else>
+            <el-table-column label="伤害占比" width="84" align="center">
+              <template #default="{ row }">{{ pct(row.v4_damage_ratio) }}</template>
+            </el-table-column>
+            <el-table-column label="承伤占比" width="84" align="center">
+              <template #default="{ row }">{{ pct(row.v4_tank_ratio) }}</template>
+            </el-table-column>
+            <el-table-column label="参团率" width="80" align="center">
+              <template #default="{ row }">{{ pct(row.v4_participation) }}</template>
+            </el-table-column>
+            <el-table-column label="标准KDA" width="84" align="center">
+              <template #default="{ row }">{{ fmt(row.v4_kda, 2) }}</template>
+            </el-table-column>
+            <el-table-column label="死亡占比" width="84" align="center">
+              <template #default="{ row }">{{ pct(row.avg_death_share) }}</template>
+            </el-table-column>
+            <el-table-column label="分钟插眼" width="84" align="center">
+              <template #default="{ row }">{{ fmt(row.v4_ward_per_min, 2) }}</template>
+            </el-table-column>
+            <el-table-column label="伤转率" width="80" align="center">
+              <template #default="{ row }">{{ fmt(row.v4_damage_conversion, 2) }}</template>
+            </el-table-column>
+            <el-table-column label="对位经济差" width="94" align="center">
+              <template #default="{ row }">
+                <span :class="(row.avg_lane_gold_diff || 0) > 0 ? 'tag-win' : 'tag-lose'">{{ diffText(row.avg_lane_gold_diff) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="对位伤害差" width="94" align="center">
+              <template #default="{ row }">
+                <span :class="(row.avg_lane_damage_diff || 0) > 0 ? 'tag-win' : 'tag-lose'">{{ diffText(row.avg_lane_damage_diff) }}</span>
+              </template>
+            </el-table-column>
+          </template>
           <el-table-column label="标签" min-width="210">
             <template #default="{ row }">
               <div style="display: flex; flex-wrap: wrap; gap: 4px">
@@ -254,6 +293,14 @@ const player = ref(null)
 
 const currentMetric = computed(() => metricDef(metric.value))
 const hasRankScore = computed(() => rows.value.some((r) => r.rank_score != null))
+// 当前评分模型：3.0 与 4.0 展示不同的关键数据列
+const modelId = ref('default')
+const isOpt = computed(() => modelId.value === 'optimized')
+function diffText(v) {
+  if (v == null || v === '' || Number.isNaN(Number(v))) return '—'
+  const n = Number(v)
+  return `${n > 0 ? '+' : ''}${fmt(n, 1)}`
+}
 // 优化模型 4.0 的排行分：(n×均分 + 5×6.5) ÷ (n+5)
 function rankScoreOf(summary) {
   if (!summary || summary.avg_score == null) return null
@@ -367,6 +414,12 @@ async function exportRanking() {
 
 onMounted(async () => {
   seasons.value = await db('listSeasons')
+  try {
+    const info = await db('scoringInfo')
+    modelId.value = (info && info.model && info.model.id) || 'default'
+  } catch (e) {
+    modelId.value = 'default'
+  }
   await load()
 })
 </script>
