@@ -2160,7 +2160,8 @@ function dataAudit() {
 
 function dbStats() {
   const s = fs.existsSync(dbFile) ? fs.statSync(dbFile) : null
-  return { file: dbFile, size: s ? s.size : 0 }
+  // 只返回大小：库文件路径属于服务器内部信息，不通过接口下发给任何角色
+  return { size: s ? s.size : 0 }
 }
 
 function closeDb() {
