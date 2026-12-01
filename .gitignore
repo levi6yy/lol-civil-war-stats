@@ -26,6 +26,5 @@ tools/_*.js
 *.db-shm
 *.db-wal
 
-# 初始数据库（含真实战绩，按 README 自行拷贝）
-web/seed/*.db
+
 
