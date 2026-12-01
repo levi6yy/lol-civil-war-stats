@@ -30,13 +30,20 @@
           <el-button size="small" @click="exportRanking">导出排行榜</el-button>
         </div>
 
-        <el-table :data="rows" size="small" border style="width: 100%" @row-click="showPlayer">
-          <el-table-column label="排名" width="64" align="center">
+        <el-table
+          :data="rows"
+          size="small"
+          border
+          style="width: 100%"
+          max-height="calc(100vh - 296px)"
+          @row-click="showPlayer"
+        >
+          <el-table-column label="排名" width="64" align="center" fixed="left">
             <template #default="{ $index }">
               <span :class="'rank-' + ($index + 1)">{{ $index + 1 }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="选手" min-width="170">
+          <el-table-column label="选手" min-width="170" fixed="left">
             <template #default="{ row }">
               <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
                 <span style="font-weight: 600">{{ row.name || row.display_name || row.player_id }}</span>
