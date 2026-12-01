@@ -975,6 +975,17 @@ function computeV4MatchMetrics(players, weightsCfg = null, opts = {}) {
           : null
     p.death_share = t.deaths > 0 ? round((deaths / t.deaths) * 100, 2) : null
     p.ward_per_min = p.ward != null && duration ? round(Number(p.ward) / duration, 2) : null
+    // 4.0 不再计算这些旧指标，显式置空：库里仍有这些列，写库时不能是 undefined
+    p.tank_conversion = null
+    p.gold_ratio = null
+    p.damage_per_min = null
+    p.gold_per_min = null
+    p.damage_tank_ratio = null
+    p.economy_rate = null
+    p.kill_participation = null
+    p.death_cost = null
+    p.vision_gold = null
+    p.assist_ratio = null
 
     // 对位：己方该位置恰好 1 人、对方恰好 1 人、位置不是未分路、双方经济/伤害有效
     p.lane_gold_diff = null
