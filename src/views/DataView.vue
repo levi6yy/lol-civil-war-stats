@@ -130,6 +130,9 @@
               {{ (scoreInfo.model || {}).desc }}。基础数据（击杀、经济、伤害、承伤、插眼等）完全共用，换模型只是重新算分，不动任何原始记录；
               以后新增的模型会自动出现在这个下拉里。
             </div>
+            <div v-if="isOptimized" class="muted" style="font-size: 11.5px; margin-top: 4px">
+              优化模型 4.0 的五维权重按位置固定（细则第七节），「评分 3.0 权重」面板只在默认模型下显示；想调四维权重请先切回默认模型。
+            </div>
           </div>
 
           <div class="card">
