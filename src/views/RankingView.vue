@@ -69,6 +69,12 @@
           <el-table-column label="场次" width="66" align="center">
             <template #default="{ row }">{{ row.games }}</template>
           </el-table-column>
+          <el-table-column v-if="hasRankScore" label="排行分" width="92" align="center">
+            <template #default="{ row }">
+              <span class="mono" style="color: var(--gold); font-weight: 700">{{ fmt(row.rank_score, 2) }}</span>
+              <div v-if="row.sample_enough === false" class="muted" style="font-size: 10.5px">样本不足</div>
+            </template>
+          </el-table-column>
           <el-table-column label="胜场" width="66" align="center">
             <template #default="{ row }">{{ row.wins }}</template>
           </el-table-column>
@@ -193,6 +199,9 @@
                 {{ gradeOf(player.summary?.avg_score).letter }}
               </span>
             </div>
+            <div v-if="hasRankScore" class="muted" style="font-size: 11px; margin-top: 4px">
+              排行分 {{ fmt(rankScoreOf(player.summary), 2) }} · {{ player.summary?.games || 0 }} 局
+            </div>
           </div>
           <div class="kpi">
             <div class="kpi-label">MVP 次数</div>
@@ -244,6 +253,13 @@ const focus = ref(null)
 const player = ref(null)
 
 const currentMetric = computed(() => metricDef(metric.value))
+const hasRankScore = computed(() => rows.value.some((r) => r.rank_score != null))
+// 优化模型 4.0 的排行分：(n×均分 + 5×6.5) ÷ (n+5)
+function rankScoreOf(summary) {
+  if (!summary || summary.avg_score == null) return null
+  const n = Number(summary.games) || 0
+  return (n * Number(summary.avg_score) + 5 * 6.5) / (n + 5)
+}
 const maxValue = computed(() => {
   const vals = rows.value.map((r) => Number(r[metric.value]) || 0)
   return Math.max(1, ...vals)

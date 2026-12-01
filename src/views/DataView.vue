@@ -134,7 +134,7 @@
 
           <div class="card">
             <div class="card-title">
-              评分 3.0 · 位置公平校准
+              评分 {{ (scoreInfo.model || {}).label }} · {{ (scoreInfo.model || {}).version }}
               <span class="hint">五位置最高与最低相差 {{ posGap }} 分，评分表示「本位置内有多强」</span>
             </div>
             <div class="calib-grid">
@@ -147,9 +147,25 @@
               </div>
             </div>
             <div class="muted" style="font-size: 11.5px; margin-top: 8px">
-              标定方式：五档线以文档标准为骨架，按本库同位置分布温和平移（文档线本来就对得上的指标不动），
-              再把每个位置的原始分对齐到该位置的目标分（基准 {{ scoreInfo.target || 7.35 }}，按旧版保留 {{ Math.round((scoreInfo.pos_keep ?? 0.3) * 100) }}% 的位置差距，可在下方「评分调参」里改）；
-              只压不放，单场高分不会被放大。新增对局多了以后重新标定一次即可。
+              {{ (scoreInfo.model || {}).id === 'optimized'
+                ? '标定方式：每项阈值直接取本库同位置分位点（P82 / P60 / P40 / P18），按 n÷(n+20) 与默认线混合；对位线强制对称。目标均分 6.5、标准差 1.5，胜负系数默认 ±4%，不保留位置差。'
+                : '标定方式：五档线以文档标准为骨架，按本库同位置分布温和平移（文档线本来就对得上的指标不动），再把每个位置的原始分对齐到该位置的目标分（基准 ' + (scoreInfo.target || 7.35) + '，按旧版保留 ' + Math.round((scoreInfo.pos_keep ?? 0.3) * 100) + '% 的位置差距，可在下方「评分调参」里改）；只压不放，单场高分不会被放大。' }}
+              新增对局多了以后重新标定一次即可。
+            </div>
+            <div v-if="selfcheckRows.length" style="margin-top: 10px">
+              <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">
+                标定自检：每格为「S 档 / D 档」占比，正常 15%~25%，任一项超过 35% 标红
+              </div>
+              <el-table :data="selfcheckRows" size="small" border>
+                <el-table-column prop="position" label="位置" width="70" />
+                <el-table-column v-for="m in selfcheckMetrics" :key="m.key" :label="m.label" min-width="94">
+                  <template #default="{ row }">
+                    <span :style="{ color: row[m.key] && row[m.key].warn ? '#ff6b6b' : 'inherit' }">
+                      {{ row[m.key] ? row[m.key].sPct + ' / ' + row[m.key].dPct : '—' }}
+                    </span>
+                  </template>
+                </el-table-column>
+              </el-table>
             </div>
             <div style="display: flex; gap: 10px; align-items: center; margin-top: 10px">
               <el-button v-if="isAdmin" size="small" type="primary" plain :loading="recalibrating" @click="recalibrate">
@@ -172,12 +188,12 @@
               评分调参
               <span class="hint">位置差距与胜负系数都能在这里改，点应用后整库重算</span>
             </div>
-            <div class="weight-row">
+            <div class="weight-row" v-if="!isOptimized">
               <span style="width: 96px; font-size: 12.5px">位置差距保留</span>
               <el-slider v-model="tuning.posKeep" :min="0" :max="100" :step="5" style="flex: 1" />
               <span class="mono" style="width: 54px; text-align: right">{{ tuning.posKeep }}%</span>
             </div>
-            <div class="muted" style="font-size: 11.5px; margin: 0 0 10px">
+            <div class="muted" v-if="!isOptimized" style="font-size: 11.5px; margin: 0 0 10px">
               0%＝五个位置均分完全拉平（只在位置内比高低）；100%＝完整保留旧版差距（辅助偏高、打野偏低）。
               当前五位置最高与最低相差 <span class="mono">{{ posGap }}</span> 分。
             </div>
@@ -193,14 +209,14 @@
               <el-button size="small" type="primary" :loading="tuningSaving" @click="applyTuning">
                 应用并重算
               </el-button>
-              <el-button size="small" plain @click="resetTuning">恢复默认（30% / ±8%）</el-button>
+              <el-button size="small" plain @click="resetTuning">恢复默认（{{ isOptimized ? '±4%' : '30% / ±8%' }}）</el-button>
               <span class="muted" style="font-size: 11.5px">
-                生效中：保留 {{ Math.round((scoreInfo.pos_keep ?? 0.3) * 100) }}% · ±{{ Math.round((scoreInfo.win_delta ?? 0.08) * 100) }}%
+                生效中：<template v-if="!isOptimized">保留 {{ Math.round((scoreInfo.pos_keep ?? 0.3) * 100) }}% · </template>±{{ Math.round((scoreInfo.win_delta ?? 0.08) * 100) }}%
               </span>
             </div>
           </div>
 
-          <div v-if="isAdmin" class="card">
+          <div v-if="isAdmin && !isOptimized" class="card">
             <div class="card-title">
               评分 3.0 权重
               <span class="hint">四维总权重 + 维度内子权重，保存后按位置重算全部对局</span>
@@ -299,11 +315,13 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, parseTags, fmt } from '../api'
 import { isAdmin } from '../auth'
 import { DIM_LABELS, DIM_ORDER, DIM_METRICS, METRIC_LABELS, POSITIONS, DIM_WEIGHTS, SUB_WEIGHTS, defaultWeightsConfig, gradeOf, SCORE_SCALES, DEFAULT_SCALE } from '../scoring'
+
+defineOptions({ name: 'DataView' })
 
 const emit = defineEmits(['changed'])
 
@@ -323,6 +341,7 @@ const auditDone = ref(false)
 const canUseModel = true
 const isWeb = !!(window.api && window.api.uploadFile)
 const scoreInfo = ref({})
+const isOptimized = computed(() => (scoreInfo.value.model || {}).id === 'optimized')
 const recalibrating = ref(false)
 
 // 评分调参（位置差距保留比例 %，胜负系数 ±%）
@@ -354,6 +373,30 @@ function syncTuningFromInfo() {
   modelPick.value = (scoreInfo.value.model || {}).id || 'default'
 }
 const tuningSaving = ref(false)
+// 优化模型 4.0 的标定自检表
+const V4_METRIC_LABEL = {
+  damageRatio: '伤害占比',
+  damageConversion: '伤转率',
+  tankRatio: '承伤占比',
+  participation: '参团率',
+  kda: '标准KDA',
+  deathShare: '死亡占比',
+  wardPerMin: '分钟插眼',
+  laneGoldDiff: '对位经济差',
+  laneDamageDiff: '对位伤害差'
+}
+const selfcheckRows = computed(() => {
+  const sc = scoreInfo.value.selfcheck
+  if (!sc) return []
+  return Object.keys(sc).map((pos) => ({ position: pos, ...sc[pos] }))
+})
+const selfcheckMetrics = computed(() => {
+  const sc = scoreInfo.value.selfcheck
+  if (!sc) return []
+  const keys = new Set()
+  for (const pos of Object.keys(sc)) for (const k of Object.keys(sc[pos])) keys.add(k)
+  return [...keys].map((k) => ({ key: k, label: V4_METRIC_LABEL[k] || k }))
+})
 const posGap = computed(() => {
   const arr = (scoreInfo.value.byPos || []).map((x) => Number(x.avg_score)).filter((v) => Number.isFinite(v))
   if (!arr.length) return '—'
@@ -379,8 +422,8 @@ async function applyTuning() {
 }
 
 function resetTuning() {
-  tuning.posKeep = 30
-  tuning.winMod = 8
+  tuning.posKeep = isOptimized.value ? 0 : 30
+  tuning.winMod = isOptimized.value ? 4 : 8
   applyTuning()
 }
 
@@ -665,6 +708,23 @@ async function removeChampion(row) {
 }
 
 onMounted(loadAll)
+
+// 组件被 keep-alive 缓存：再次进入时只刷新计数类数据，不覆盖正在编辑的权重/调参
+let activatedOnce = false
+onActivated(async () => {
+  if (!activatedOnce) {
+    activatedOnce = true
+    return
+  }
+  try {
+    overview.value = await db('overview')
+    dbInfo.value = await db('dbStats')
+    champions.value = await db('listChampions')
+    seasons.value = await db('listSeasons')
+  } catch (e) {
+    // 刷新失败保留原状态，不打断编辑
+  }
+})
 </script>
 
 <style scoped>

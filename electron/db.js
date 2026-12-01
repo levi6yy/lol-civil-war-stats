@@ -16,7 +16,21 @@ const {
   setModel,
   currentModel,
   currentModelId,
-  listModels
+  listModels,
+  setV4Calibration,
+  getV4Calibration,
+  buildV4Calibration,
+  scoreV4Indicator,
+  V4_VERSION,
+  V4_TARGET,
+  V4_TARGET_SD,
+  V4_K_MIN,
+  V4_K_MAX,
+  V4_METRIC_KEYS,
+  V4_METRIC_LABELS,
+  V4_DIM_ORDER,
+  V4_DIM_LABELS,
+  V4_DIM_METRICS
 } = require('./metrics')
 const championClasses = require('./champion-classes')
 const { similarity } = require('./parser')
@@ -222,19 +236,34 @@ async function init(dataDir) {
   }
 }
 
+/** 每个评分模型各自一套标定，互不覆盖 */
+function calibKeysOf(modelId) {
+  return modelId === 'optimized'
+    ? { calib: 'scoring_calib_optimized', pos: 'pos_calib_optimized', version: 'scoring_version_optimized' }
+    : { calib: 'scoring_calib', pos: 'pos_calib', version: 'scoring_version' }
+}
+
 /** 载入运行时参数：分位阈值表 + 位置标准化参数（每次评分前都要有） */
 function loadRuntime() {
   const s = getSettings()
-  // 评分模型（默认 default；以后新增模型存在 settings.scoring_model）
-  setModel(s.scoring_model || 'default')
-  setCalibration(s.scoring_calib || null)
-  const pc = s.pos_calib && s.pos_calib.k ? s.pos_calib : null
+  // 评分模型（默认 default；优化模型 optimized）
+  const modelId = s.scoring_model || 'default'
+  setModel(modelId)
+  const keys = calibKeysOf(modelId)
+  if (modelId === 'optimized') {
+    setCalibration(null)
+    setV4Calibration(s[keys.calib] || null)
+  } else {
+    setV4Calibration(null)
+    setCalibration(s[keys.calib] || null)
+  }
+  const pc = s[keys.pos] && s[keys.pos].k ? s[keys.pos] : null
   POS_K = pc
   // 评分调参（位置差保留比例、胜负系数幅度）
   const tuning = s.scoring_tuning || {}
   CURRENT_POS_KEEP = tuning.posKeep != null ? clampNum(tuning.posKeep, 0, 1) : POS_KEEP
   setWinMod(tuning.winMod != null ? clampNum(tuning.winMod, 0, 0.3) : WIN_DELTA)
-  return { calib: s.scoring_calib || null, posK: POS_K, tuning }
+  return { calib: s[keys.calib] || null, posK: POS_K, tuning }
 }
 
 /**
@@ -250,6 +279,12 @@ function tuningStale(posRow) {
   if (!pc) return true
   if (pc.win_delta == null) return true
   if ((pc.model || 'default') !== currentModelId()) return true
+  // 优化模型固定不保留位置差
+  if (currentModelId() === 'optimized') {
+    if (Math.abs(clampNum(pc.pos_keep, 0, 1)) > 1e-6) return true
+    if (Math.abs(clampNum(pc.win_delta, 0, 0.15) - getWinMod().delta) > 1e-6) return true
+    return false
+  }
   if (Math.abs(clampNum(pc.pos_keep, 0, 1) - CURRENT_POS_KEEP) > 1e-6) return true
   if (Math.abs(clampNum(pc.win_delta, 0, 0.3) - getWinMod().delta) > 1e-6) return true
   return false
@@ -278,14 +313,18 @@ function ensureScoringReady() {
     ])
     save()
   }
-  const ver = one("SELECT value FROM settings WHERE key='scoring_version'")
-  const calibRow = one("SELECT value FROM settings WHERE key='scoring_calib'")
-  const posRow = one("SELECT value FROM settings WHERE key='pos_calib'")
-  const stale = !ver || ver.value !== SCORING_VERSION || weightStale || !calibRow || !posRow || tuningStale(posRow)
+  const modelId = currentModelId()
+  const keys = calibKeysOf(modelId)
+  const ver = one('SELECT value FROM settings WHERE key=?', [keys.version])
+  const calibRow = one('SELECT value FROM settings WHERE key=?', [keys.calib])
+  const posRow = one('SELECT value FROM settings WHERE key=?', [keys.pos])
+  const wantVer = modelId === 'optimized' ? V4_VERSION : SCORING_VERSION
+  const stale = !ver || ver.value !== wantVer || weightStale || !calibRow || !posRow || tuningStale(posRow)
   if (!stale) return { recalibrated: false }
   recalibrate()
-  run("INSERT INTO settings (key, value) VALUES ('scoring_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [
-    SCORING_VERSION
+  run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
+    keys.version,
+    wantVer
   ])
   save()
   return { recalibrated: true }
@@ -1044,6 +1083,23 @@ function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
   const { sql, params, whereSql, whereParams } = buildGroupQuery(filters)
   const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC'
   const rows = all(`SELECT * FROM (${sql}) g ORDER BY ${col} ${dir} NULLS LAST, games DESC`, params)
+  // 优化模型 4.0：排行分 = (n×均分 + m×6.5) ÷ (n+m)，出场不足 m 局不参与名次
+  if (currentModelId() === 'optimized') {
+    const m = 5
+    const prior = V4_TARGET
+    for (const r of rows) {
+      const n = Number(r.games) || 0
+      const avg = r.avg_score == null ? prior : Number(r.avg_score)
+      r.rank_score = round((n * avg + m * prior) / (n + m), 2)
+      r.sample_enough = n >= m
+    }
+    if (metric === 'avg_score') {
+      rows.sort((a, b) => {
+        if (a.sample_enough !== b.sample_enough) return a.sample_enough ? -1 : 1
+        return dir === 'ASC' ? a.rank_score - b.rank_score : b.rank_score - a.rank_score
+      })
+    }
+  }
   attachAccounts(rows)
   attachChampions(rows, whereSql, whereParams)
   attachPositions(rows, whereSql, whereParams)
@@ -1385,13 +1441,13 @@ function writeDetailScores(detailId, p) {
      kill_participation=?, death_cost=?, ward_per_min=?, vision_gold=?, assist_ratio=?, tags=?
      WHERE detail_id=?`,
     [
-      p.damage_ratio,
-      p.tank_ratio,
-      p.damage_conversion,
-      p.tank_conversion,
-      p.kda_factor,
-      p.comprehensive_score,
-      p.match_rank,
+      p.damage_ratio ?? null,
+      p.tank_ratio ?? null,
+      p.damage_conversion ?? null,
+      p.tank_conversion ?? null,
+      p.kda_factor ?? null,
+      p.comprehensive_score ?? null,
+      p.match_rank ?? null,
       JSON.stringify(p.score_detail || {}),
       p.gold_ratio ?? null,
       p.damage_per_min ?? null,
@@ -1470,6 +1526,156 @@ function recalcAll() {
  * 3. 按位置标准化并落库
  * @param {Object} opts { target, method:'affine'|'quantile', strength:0~1, sd }
  */
+/** 从已落库的 score_detail 里取 9 项指标的原始值（供 v4 标定用） */
+function readV4Rows() {
+  const rows = all('SELECT position, score_detail FROM match_details WHERE score_detail IS NOT NULL')
+  const out = []
+  for (const r of rows) {
+    let d = null
+    try {
+      d = JSON.parse(r.score_detail)
+    } catch (_) {
+      continue
+    }
+    if (!d || !d.dims) continue
+    const o = { position: r.position || '未分路' }
+    for (const dim of Object.keys(d.dims)) {
+      for (const it of (d.dims[dim] && d.dims[dim].items) || []) o[it.key] = it.raw
+    }
+    out.push(o)
+  }
+  return out
+}
+
+/** 标定自检：每个位置每项指标的 S 档（≥9）/ D 档（≤3）占比 */
+function v4SelfCheck() {
+  const rows = all('SELECT position, score_detail FROM match_details WHERE score_detail IS NOT NULL')
+  const agg = {}
+  for (const r of rows) {
+    let d = null
+    try {
+      d = JSON.parse(r.score_detail)
+    } catch (_) {
+      continue
+    }
+    if (!d || !d.dims) continue
+    const pos = r.position || '未分路'
+    for (const dim of Object.keys(d.dims)) {
+      for (const it of (d.dims[dim] && d.dims[dim].items) || []) {
+        if (it.score == null) continue
+        agg[pos] = agg[pos] || {}
+        const a = (agg[pos][it.key] = agg[pos][it.key] || { n: 0, s: 0, d: 0 })
+        a.n++
+        if (it.score >= 9) a.s++
+        if (it.score <= 3) a.d++
+      }
+    }
+  }
+  const out = {}
+  for (const pos of Object.keys(agg)) {
+    out[pos] = {}
+    for (const key of Object.keys(agg[pos])) {
+      const a = agg[pos][key]
+      out[pos][key] = {
+        n: a.n,
+        sPct: round((a.s / a.n) * 100, 1),
+        dPct: round((a.d / a.n) * 100, 1),
+        warn: a.s / a.n > 0.35 || a.d / a.n > 0.35
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * 优化模型 4.0 标定（三遍）
+ * 1) 默认线跑一遍，把 9 项派生指标写进 score_detail
+ * 2) 分位点 P82/P60/P40/P18 + n÷(n+20) 混合生成阈值表，带新阈值重算，统计各位置均值/标准差
+ * 3) 求 k(pos)，再算一遍落库
+ */
+function recalibrateV4({ winMod = 0.04 } = {}) {
+  const settings = getSettings()
+  const cfg = settings.weights || DEFAULT_TEMPLATES
+  const winDelta = clampNum(winMod == null ? 0.04 : winMod, 0, 0.15)
+  setWinMod(winDelta)
+  saveSettings({ scoring_tuning: { posKeep: 0, winMod: winDelta } })
+  CURRENT_POS_KEEP = 0
+
+  // 1) 默认线跑一遍
+  setV4Calibration(null)
+  setCalibration(null)
+  recalcPass(null, cfg, false)
+
+  // 2) 生成阈值表（分位 + 混合）
+  const rows = readV4Rows()
+  const calib = buildV4Calibration(rows)
+  calib.built_at = nowStr()
+  calib.model = 'optimized'
+  setV4Calibration(calib)
+  saveSettings({ scoring_calib_optimized: calib })
+
+  // 3) 不带位置系数重算，统计各位置均值/标准差
+  const pass2 = recalcPass(null, cfg, true)
+  const k = {}
+  const means = {}
+  const sds = {}
+  const samples = {}
+  for (const [pos, v] of Object.entries(pass2.agg)) {
+    samples[pos] = v.n
+    const mean = v.n > 0 ? v.sum / v.n : 0
+    const variance = v.n > 1 ? Math.max(v.sq / v.n - mean * mean, 0) : 0
+    const sd = Math.sqrt(variance)
+    means[pos] = round(mean, 3)
+    sds[pos] = round(sd, 3)
+    k[pos] = v.n >= 10 && sd > 0.05 ? round(clampNum(V4_TARGET_SD / sd, V4_K_MIN, V4_K_MAX), 4) : 1
+  }
+  const detailCount = one('SELECT COUNT(*) AS c FROM match_details')
+  const targetByPos = {}
+  for (const pos of Object.keys(means)) targetByPos[pos] = V4_TARGET
+  const posCalib = {
+    target: V4_TARGET,
+    targetByPos,
+    pos_keep: 0,
+    win_delta: winDelta,
+    model: 'optimized',
+    version: V4_VERSION,
+    target_sd: V4_TARGET_SD,
+    method: 'quantile-blend',
+    k,
+    mean: means,
+    sd: sds,
+    samples,
+    detail_count: detailCount ? detailCount.c : 0,
+    built_at: nowStr()
+  }
+  saveSettings({ pos_calib_optimized: posCalib })
+  POS_K = posCalib
+
+  // 4) 带系数再算一遍落库
+  const pass3 = recalcPass(POS_K, cfg, false)
+
+  // 5) 自检表
+  const selfcheck = v4SelfCheck()
+  const calib2 = { ...calib, selfcheck }
+  saveSettings({ scoring_calib_optimized: calib2 })
+  setV4Calibration(calib2)
+
+  return {
+    ok: true,
+    model: 'optimized',
+    version: V4_VERSION,
+    matches: pass3.matches,
+    target: V4_TARGET,
+    targetSd: V4_TARGET_SD,
+    winDelta,
+    k,
+    mean: means,
+    sd: sds,
+    samples,
+    selfcheck
+  }
+}
+
 function recalibrate({
   target = CALIB_TARGET,
   method = CALIB_METHOD,
@@ -1479,6 +1685,7 @@ function recalibrate({
   posKeep = CURRENT_POS_KEEP,
   winMod = null
 } = {}) {
+  if (currentModelId() === 'optimized') return recalibrateV4({ winMod: winMod == null ? 0.04 : winMod })
   const settings = getSettings()
   const cfg = settings.weights || DEFAULT_TEMPLATES
   // 胜负系数幅度：本次调用带了就用新的，否则沿用已保存的
@@ -1641,6 +1848,10 @@ function reopen() {
  * @param {String} modelId
  */
 function setScoringModel(modelId) {
+  // 兼容 Electron IPC 直接传字符串、网页端 POST 传对象两种调用方式
+  if (modelId && typeof modelId === 'object') {
+    modelId = modelId.modelId || modelId.id || modelId.model || modelId.value
+  }
   const target = String(modelId || 'default')
   if (!listModels().some((m) => m.id === target)) throw new Error('未知的评分模型: ' + target)
   loadRuntime()
@@ -1648,16 +1859,20 @@ function setScoringModel(modelId) {
     return { model: target, changed: false, matches: 0 }
   }
   saveSettings({ scoring_model: target })
-  setModel(target)
-  // 换模型后旧标定不再适用，按当前调参重新标定一次
-  const r = recalibrate({})
-  return { model: target, changed: true, matches: r.matches }
+  loadRuntime()
+  // 该模型已有标定就直接复用；没有或版本不符才重新标定
+  const ready = ensureScoringReady()
+  const r = recalcPass(POS_K, null, false)
+  return { model: target, changed: true, matches: r.matches, recalibrated: ready.recalibrated }
 }
 
 function scoringInfo() {
   const s = getSettings()
-  const calib = s.scoring_calib || null
-  const posCalib = s.pos_calib || null
+  loadRuntime()
+  const modelId = currentModelId()
+  const keys = calibKeysOf(modelId)
+  const calib = s[keys.calib] || null
+  const posCalib = s[keys.pos] || null
   const weights = s.weights || DEFAULT_TEMPLATES
   const byPos = all(
     `SELECT COALESCE(position,'未分路') AS position, COUNT(*) AS games,
@@ -1672,13 +1887,13 @@ function scoringInfo() {
      FROM match_details WHERE comprehensive_score IS NOT NULL`
   )
   return {
-    version: SCORING_VERSION,
+    version: modelId === 'optimized' ? V4_VERSION : SCORING_VERSION,
     model: (() => {
       const m = currentModel()
       return { id: m.id, label: m.label, version: m.version, desc: m.desc }
     })(),
     models: listModels(),
-    mode: (calib && calib.mode) || 'doc',
+    mode: (calib && (calib.method || calib.mode)) || 'doc',
     shrink: calib && calib.shrink != null ? calib.shrink : CALIB_SHRINK,
     target: (posCalib && posCalib.target) || CALIB_TARGET,
     targetByPos: (posCalib && posCalib.targetByPos) || null,
@@ -1690,8 +1905,14 @@ function scoringInfo() {
     k: (posCalib && posCalib.k) || null,
     mean: (posCalib && posCalib.mean) || null,
     sd: (posCalib && posCalib.sd) || null,
-    weights_version: weights.version,
+    weights_version: modelId === 'optimized' ? 4 : weights.version,
     calibrated: !!(posCalib && posCalib.k && Object.keys(posCalib.k).length),
+    // 优化模型 4.0 专有：标定口径与自检表
+    calib_method: calib ? calib.method || null : null,
+    calib_pcts: calib ? calib.pcts || null : null,
+    selfcheck: calib ? calib.selfcheck || null : null,
+    dim_order: modelId === 'optimized' ? V4_DIM_ORDER : null,
+    dim_labels: modelId === 'optimized' ? V4_DIM_LABELS : null,
     drift: (() => {
       const cur = one('SELECT COUNT(*) AS c FROM match_details')
       const base = (posCalib && posCalib.detail_count) || 0

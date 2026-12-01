@@ -38,7 +38,10 @@
     </aside>
 
     <main class="main">
-      <component :is="currentView" @navigate="go" @changed="refreshCounts" />
+      <!-- 数据管理页保留组件状态：切到别的标签再回来，未保存的滑杆/输入不会被重置 -->
+      <keep-alive :include="['DataView']">
+        <component :is="currentView" @navigate="go" @changed="refreshCounts" />
+      </keep-alive>
     </main>
 
     <!-- 登录 / 注册 -->

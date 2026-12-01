@@ -35,6 +35,15 @@ if (-not $svc -or $svc.Status -ne 'Running') {
   Start-Sleep -Seconds 5
 }
 
+# 2.5 服务在跑但后台可能是 Stopped（WantRunning=false），这时隧道是断的，需要 tailscale up
+$tsJson = ''
+try { $tsJson = (& $ts status --json 2>&1 | Out-String) } catch {}
+if ($tsJson -match '"BackendState"\s*:\s*"Stopped"') {
+  W 'Tailscale 后台处于 Stopped，执行 tailscale up --hostname civilwar'
+  try { & $ts up --hostname civilwar 2>&1 | Out-Null } catch { W "tailscale up 失败：$($_.Exception.Message)" }
+  Start-Sleep -Seconds 6
+}
+
 # 3. Funnel 映射是否还在
 $funnelOk = $false
 try {
@@ -66,6 +75,8 @@ if (-not $pubOk) {
   try {
     Restart-Service Tailscale -Force
     Start-Sleep -Seconds 10
+    & $ts up --hostname civilwar 2>&1 | Out-Null
+    Start-Sleep -Seconds 3
     & $ts funnel --bg 8080 2>&1 | Out-Null
   } catch { W "重启 Tailscale 失败：$($_.Exception.Message)" }
 }

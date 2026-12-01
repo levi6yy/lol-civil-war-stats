@@ -642,6 +642,533 @@ function buildTags(p, detail, peers, scale = 1) {
   return tags.slice(0, 5)
 }
 
+// ==================== 优化模型 4.0（v4a） ====================
+// 与 3.0 完全独立的实现：9 项指标、五维权重、对位线、缺失维度不计、分位标定。
+// 与 3.0 共用基础数据与库结构，切换模型只重算分数。
+const V4_VERSION = 'v4a'
+const V4_DIM_ORDER = ['output', 'tank', 'combat', 'vision', 'lane']
+const V4_DIM_LABELS = {
+  output: '输出线',
+  tank: '承伤线',
+  combat: '作战线',
+  vision: '视野线',
+  lane: '对位线'
+}
+const V4_METRIC_LABELS = {
+  damageRatio: '伤害占比',
+  damageConversion: '伤转率',
+  tankRatio: '承伤占比',
+  participation: '参团率',
+  kda: '标准KDA',
+  deathShare: '死亡占比',
+  wardPerMin: '分钟插眼',
+  laneGoldDiff: '对位经济差',
+  laneDamageDiff: '对位伤害差'
+}
+const V4_DIM_METRICS = {
+  output: ['damageRatio', 'damageConversion'],
+  tank: ['tankRatio'],
+  combat: ['participation', 'kda', 'deathShare'],
+  vision: ['wardPerMin'],
+  lane: ['laneGoldDiff', 'laneDamageDiff']
+}
+const V4_SUB_WEIGHTS = {
+  output: { damageRatio: 60, damageConversion: 40 },
+  tank: { tankRatio: 100 },
+  combat: { participation: 35, kda: 30, deathShare: 35 },
+  vision: { wardPerMin: 100 },
+  lane: { laneGoldDiff: 60, laneDamageDiff: 40 }
+}
+const V4_DIM_WEIGHTS = {
+  上单: { output: 25, tank: 15, combat: 35, vision: 5, lane: 20 },
+  打野: { output: 25, tank: 15, combat: 40, vision: 10, lane: 10 },
+  中单: { output: 35, tank: 5, combat: 35, vision: 5, lane: 20 },
+  ADC: { output: 35, tank: 0, combat: 40, vision: 5, lane: 20 },
+  辅助: { output: 10, tank: 10, combat: 45, vision: 30, lane: 5 },
+  [DEFAULT_POSITION]: { output: 30, tank: 10, combat: 45, vision: 15, lane: 0 }
+}
+// 默认阈值：S / A / B / C 四条线（死亡占比为反向，S 线最小）
+const V4_THRESHOLDS = {
+  damageRatio: {
+    上单: [29.0, 25.5, 22.0, 18.0],
+    打野: [24.0, 19.0, 14.5, 11.5],
+    中单: [30.5, 25.0, 21.5, 18.5],
+    ADC: [30.5, 25.0, 21.5, 15.5],
+    辅助: [16.0, 10.5, 7.5, 5.5]
+  },
+  damageConversion: {
+    上单: [2.35, 2.05, 1.8, 1.45],
+    打野: [1.75, 1.4, 1.2, 0.95],
+    中单: [2.4, 2.1, 1.75, 1.3],
+    ADC: [2.05, 1.8, 1.5, 1.1],
+    辅助: [1.6, 1.25, 1.0, 0.65]
+  },
+  tankRatio: {
+    上单: [30.0, 26.5, 23.5, 19.0],
+    打野: [27.0, 24.5, 22.5, 19.5],
+    中单: [22.5, 20.0, 17.5, 15.5],
+    ADC: [20.5, 18.0, 16.0, 14.0],
+    辅助: [18.5, 15.5, 13.5, 11.0]
+  },
+  participation: {
+    上单: [54.5, 48.0, 41.5, 30.0],
+    打野: [70.0, 60.5, 54.5, 38.0],
+    中单: [64.0, 58.0, 50.5, 36.5],
+    ADC: [62.5, 52.5, 45.5, 34.0],
+    辅助: [70.0, 62.5, 50.0, 39.0]
+  },
+  kda: {
+    上单: [3.25, 2.2, 1.8, 1.25],
+    打野: [5.3, 3.65, 2.4, 1.5],
+    中单: [6.0, 3.6, 2.4, 1.1],
+    ADC: [5.6, 3.0, 1.95, 0.9],
+    辅助: [6.9, 3.9, 2.65, 1.35]
+  },
+  deathShare: {
+    上单: [14.5, 18.0, 25.0, 29.5],
+    打野: [12.5, 17.5, 21.0, 25.0],
+    中单: [12.0, 17.0, 21.5, 28.0],
+    ADC: [13.0, 18.5, 21.5, 27.0],
+    辅助: [12.0, 16.5, 19.5, 25.0]
+  },
+  wardPerMin: {
+    上单: [0.4, 0.36, 0.32, 0.25],
+    打野: [0.24, 0.17, 0.13, 0.08],
+    中单: [0.36, 0.24, 0.17, 0.11],
+    ADC: [0.4, 0.35, 0.32, 0.27],
+    辅助: [1.42, 1.2, 1.13, 0.97]
+  },
+  laneGoldDiff: {
+    上单: [5.5, 1.5, -1.5, -5.5],
+    打野: [5.7, 3.1, -3.1, -5.7],
+    中单: [6.2, 1.6, -1.6, -6.2],
+    ADC: [6.4, 1.6, -1.6, -6.4],
+    辅助: [5.3, 1.2, -1.2, -5.3]
+  },
+  laneDamageDiff: {
+    上单: [11.0, 3.7, -3.7, -11.0],
+    打野: [10.8, 2.0, -2.0, -10.8],
+    中单: [11.1, 3.2, -3.2, -11.1],
+    ADC: [13.7, 2.5, -2.5, -13.7],
+    辅助: [16.1, 5.0, -5.0, -16.1]
+  }
+}
+const V4_METRIC_KEYS = Object.keys(V4_METRIC_LABELS)
+const V4_TARGET = 6.5
+const V4_TARGET_SD = 1.5
+const V4_K_MIN = 0.65
+const V4_K_MAX = 1.0
+const V4_CALIB_PCTS = [0.82, 0.6, 0.4, 0.18]
+const V4_BLEND_N = 20
+const V4_MIN_SAMPLES = 8
+
+let ACTIVE_V4_CALIB = null
+function setV4Calibration(calib) {
+  ACTIVE_V4_CALIB = calib && calib.metrics ? calib : null
+  return ACTIVE_V4_CALIB
+}
+function getV4Calibration() {
+  return ACTIVE_V4_CALIB
+}
+
+/** 未分路的默认线：五个位置的算术平均 */
+function v4DefaultLines(key, position) {
+  const t = V4_THRESHOLDS[key]
+  if (!t) return null
+  if (t[position]) return t[position].slice()
+  const vals = POSITIONS.map((p) => t[p]).filter(Boolean)
+  if (!vals.length) return null
+  const out = [0, 1, 2, 3].map((i) => vals.reduce((s, v) => s + v[i], 0) / vals.length)
+  return out
+}
+
+function v4ThresholdsOf(key, position, calib = ACTIVE_V4_CALIB) {
+  const pos = position || DEFAULT_POSITION
+  if (calib && calib.metrics && calib.metrics[key] && calib.metrics[key][pos]) {
+    const v = calib.metrics[key][pos]
+    if (Array.isArray(v) && v.length === 4) return v.map(Number)
+  }
+  return v4DefaultLines(key, pos)
+}
+
+/** 四档换分（与 3.0 同一函数），相邻线相等时强制拉开 5% 档距 */
+function v4Ladder(value, lines) {
+  if (value == null || !isFinite(value) || !lines) return null
+  let [S, A, B, C] = lines.map(Number)
+  const span = Math.abs(S - C) || Math.abs(S - A) || 1
+  const gap = span * 0.05
+  if (!isFinite(S) || !isFinite(A) || !isFinite(B) || !isFinite(C)) return null
+  if (Math.abs(S - A) < 1e-9) A = S - gap
+  if (Math.abs(A - B) < 1e-9) B = A - gap
+  if (Math.abs(B - C) < 1e-9) C = B - gap
+  let score
+  if (value >= S) score = 9 + (value - S) / (S - A)
+  else if (value >= A) score = 7 + (2 * (value - A)) / (S - A)
+  else if (value >= B) score = 5 + (2 * (value - B)) / (A - B)
+  else if (value >= C) score = 3 + (2 * (value - C)) / (B - C)
+  else {
+    const floor = C - (B - C)
+    score = 3 * ((value - floor) / (C - floor))
+  }
+  return clamp(score, 0, 10)
+}
+
+function scoreV4Indicator(value, key, position, calib = ACTIVE_V4_CALIB) {
+  const lines = v4ThresholdsOf(key, position, calib)
+  if (!lines) return null
+  if (key === 'deathShare') {
+    return v4Ladder(-value, lines.map((v) => -v))
+  }
+  return v4Ladder(value, lines)
+}
+
+function valueOfV4(p, key) {
+  const map = {
+    damageRatio: p.damage_ratio,
+    damageConversion: p.damage_conversion,
+    tankRatio: p.tank_ratio,
+    participation: p.participation,
+    kda: p.kda_factor,
+    deathShare: p.death_share,
+    wardPerMin: p.ward_per_min,
+    laneGoldDiff: p.lane_gold_diff,
+    laneDamageDiff: p.lane_damage_diff
+  }
+  return map[key] == null ? null : map[key]
+}
+
+/** v4 标签：全部按单项分判定，最多 4 个 */
+function buildTagsV4(p, items, heroClass) {
+  const sc = (k) => (items[k] == null ? null : items[k])
+  const pos = p.position || DEFAULT_POSITION
+  const isSupport = pos === '辅助'
+  const list = []
+  const add = (t) => {
+    if (t && !list.includes(t) && list.length < 4) list.push(t)
+  }
+  if (sc('damageRatio') != null && sc('damageRatio') >= 9) add('输出核心')
+  if (sc('damageRatio') != null && sc('damageRatio') <= 3 && !isSupport) add('输出乏力')
+  if (sc('participation') != null && sc('participation') >= 9) add('团战发动机')
+  if (sc('participation') != null && sc('participation') <= 3) add('游离团战')
+  if (
+    sc('tankRatio') != null &&
+    sc('tankRatio') >= 9 &&
+    sc('deathShare') != null &&
+    sc('deathShare') >= 4 &&
+    (['上单', '打野', '辅助'].includes(pos) || heroClass === 'tank')
+  )
+    add('前排顶住')
+  if (sc('wardPerMin') != null && sc('wardPerMin') >= 9) add('视野布控')
+  if (sc('wardPerMin') != null && sc('wardPerMin') <= 3 && ['打野', '辅助'].includes(pos)) add('视野欠账')
+  if (sc('laneGoldDiff') != null && sc('laneGoldDiff') >= 9 && !isSupport) add('对线压制')
+  if (sc('laneGoldDiff') != null && sc('laneGoldDiff') <= 3 && !isSupport) add('对线被压')
+  if (sc('damageConversion') != null && sc('damageConversion') >= 9 && !isSupport) add('经济兑现超额')
+  if (sc('damageConversion') != null && sc('damageConversion') <= 3 && !isSupport) add('经济兑现不足')
+  if (sc('deathShare') != null && sc('deathShare') <= 3 && Number(p.deaths) >= 6) add('死亡偏多')
+  if (sc('deathShare') != null && sc('deathShare') >= 9 && sc('participation') != null && sc('participation') >= 5)
+    add('生存出色')
+  if (
+    sc('kda') != null &&
+    sc('kda') >= 8 &&
+    sc('damageRatio') != null &&
+    sc('damageRatio') <= 4 &&
+    sc('participation') != null &&
+    sc('participation') <= 5 &&
+    !isSupport
+  )
+    add('KDA虚高')
+  if (p.data_check) add('数据待核对')
+  if (!list.length) {
+    const filler = ['表现均衡', '发挥稳定', '中规中矩']
+    const seed = (Number(p.kills) * 7 + Number(p.assists) * 3 + Number(p.deaths) * 5) % filler.length
+    list.push(filler[seed])
+  }
+  return list
+}
+
+/** 五维权重（含英雄定位挪动）：坦克 输出−10/承伤+10；刺客 承伤转输出，最多 10 */
+function v4DimWeightsFor(position, heroClass) {
+  const base = V4_DIM_WEIGHTS[position] || V4_DIM_WEIGHTS[DEFAULT_POSITION]
+  const w = { ...base }
+  if (heroClass === 'tank') {
+    const move = Math.min(10, w.output)
+    w.output -= move
+    w.tank += move
+  } else if (heroClass === 'assassin') {
+    const move = Math.min(10, w.tank)
+    w.tank -= move
+    w.output += move
+  }
+  return w
+}
+
+/**
+ * 优化模型 4.0 单局打分
+ * @param {Array} players 含 team/is_win/position/champion/击杀死亡助攻/经济/伤害/承伤/插眼/参团率
+ * @param {Object} weightsCfg 保留参数位（v4 权重用常量，界面权重不影响）
+ * @param {Object} opts { duration, calibK: { mean, k, target, win_delta }, teamKills: { blue, red } }
+ */
+function computeV4MatchMetrics(players, weightsCfg = null, opts = {}) {
+  const duration = Number(opts.duration) > 0 ? Number(opts.duration) : null
+  const cal = opts.calibK && typeof opts.calibK === 'object' ? opts.calibK : null
+  const winDelta =
+    cal && cal.win_delta != null ? clamp(Number(cal.win_delta), 0, 0.15) : clamp(Number(getWinMod().delta) || 0.04, 0, 0.15)
+
+  const goldOk = (v) =>
+    v != null &&
+    Number(v) >= 2000 &&
+    Number(v) <= 60000 &&
+    (!duration || (Number(v) / duration >= 150 && Number(v) / duration <= 900))
+  const dmgOk = (v) => v != null && (!duration || (Number(v) / duration >= 30 && Number(v) / duration <= 3500))
+  const tankOk = (v) => v != null && (!duration || (Number(v) / duration >= 80 && Number(v) / duration <= 3500))
+
+  const team = {}
+  for (const p of players) {
+    const t = p.team || (p.is_win ? 'blue' : 'red')
+    p.team = t
+    p._goldOk = goldOk(p.gold)
+    p._dmgOk = dmgOk(p.damage)
+    p._tankOk = tankOk(p.damage_taken)
+    team[t] = team[t] || { damage: 0, tank: 0, gold: 0, kills: 0, deaths: 0, assists: 0, members: [] }
+    team[t].members.push(p)
+    if (p._dmgOk) team[t].damage += Number(p.damage)
+    if (p._tankOk) team[t].tank += Number(p.damage_taken)
+    if (p._goldOk) team[t].gold += Number(p.gold)
+    team[t].kills += Number(p.kills) || 0
+    team[t].deaths += Number(p.deaths) || 0
+    team[t].assists += Number(p.assists) || 0
+  }
+  // 击杀总数核对（能拿到比分栏数据时）
+  const teamKills = opts.teamKills || null
+
+  // 先按队伍统计位置人数，用于找对位
+  const posCount = {}
+  for (const p of players) {
+    const t = p.team
+    const pos = p.position || DEFAULT_POSITION
+    posCount[t] = posCount[t] || {}
+    posCount[t][pos] = (posCount[t][pos] || 0) + 1
+  }
+
+  for (const p of players) {
+    const t = team[p.team]
+    const kills = Number(p.kills) || 0
+    const deaths = Number(p.deaths) || 0
+    const assists = Number(p.assists) || 0
+    const pos = p.position || DEFAULT_POSITION
+    let bad = !p._goldOk || !p._dmgOk || !p._tankOk
+
+    const gold = p._goldOk ? Number(p.gold) : null
+    const dmg = p._dmgOk ? Number(p.damage) : null
+    const tank = p._tankOk ? Number(p.damage_taken) : null
+
+    p.gold_suspect = p.gold != null && !p._goldOk
+    p.damage_ratio = dmg != null && t.damage > 0 ? round((dmg / t.damage) * 100, 2) : null
+    p.tank_ratio = tank != null && t.tank > 0 ? round((tank / t.tank) * 100, 2) : null
+    p.damage_conversion = dmg != null && gold ? round(dmg / gold, 3) : null
+    p.kda_factor = round((kills + assists) / Math.max(deaths, 1), 2)
+    p.participation =
+      p.participation != null && isFinite(Number(p.participation))
+        ? Number(p.participation)
+        : t.kills > 0
+          ? round(((kills + assists) / t.kills) * 100, 1)
+          : null
+    p.death_share = t.deaths > 0 ? round((deaths / t.deaths) * 100, 2) : null
+    p.ward_per_min = p.ward != null && duration ? round(Number(p.ward) / duration, 2) : null
+
+    // 对位：己方该位置恰好 1 人、对方恰好 1 人、位置不是未分路、双方经济/伤害有效
+    p.lane_gold_diff = null
+    p.lane_damage_diff = null
+    if (pos !== DEFAULT_POSITION && posCount[p.team][pos] === 1) {
+      const otherTeam = Object.keys(team).find((x) => x !== p.team)
+      const oppList = (team[otherTeam] && team[otherTeam].members.filter((x) => (x.position || DEFAULT_POSITION) === pos)) || []
+      if (oppList.length === 1) {
+        const opp = oppList[0]
+        if (gold != null && opp._goldOk && gold + Number(opp.gold) > 0) {
+          p.lane_gold_diff = round((gold / (gold + Number(opp.gold))) * 100 - 50, 2)
+        }
+        if (dmg != null && opp._dmgOk && dmg + Number(opp.damage) > 0) {
+          p.lane_damage_diff = round((dmg / (dmg + Number(opp.damage))) * 100 - 50, 2)
+        }
+      }
+    }
+
+    if (teamKills && teamKills[p.team] != null && Number(teamKills[p.team]) !== t.kills) bad = true
+    p.data_check = !!bad
+  }
+
+  const groups = {}
+  for (const p of players) {
+    const key = p.position || DEFAULT_POSITION
+    groups[key] = groups[key] || []
+    groups[key].push(p)
+  }
+
+  for (const p of players) {
+    const position = p.position || DEFAULT_POSITION
+    const heroClass = heroClassOf(p.champion_name)
+    const dimWeights = v4DimWeightsFor(position, heroClass)
+
+    const dims = {}
+    const scoreMap = {}
+    let baseSum = 0
+    let baseW = 0
+    for (const dim of V4_DIM_ORDER) {
+      const sub = V4_SUB_WEIGHTS[dim]
+      const items = []
+      let sum = 0
+      let wsum = 0
+      let totalW = 0
+      for (const key of V4_DIM_METRICS[dim]) {
+        const w = Number(sub[key]) || 0
+        if (!w) continue
+        totalW += w
+        const raw = valueOfV4(p, key)
+        const sc = raw == null ? null : scoreV4Indicator(raw, key, position)
+        items.push({
+          key,
+          label: V4_METRIC_LABELS[key] || key,
+          raw: round(raw, 4),
+          score: sc == null ? null : round(sc, 2),
+          weight: round(w, 1)
+        })
+        if (sc != null) {
+          scoreMap[key] = sc
+          sum += sc * w
+          wsum += w
+        }
+      }
+      const weight = Number(dimWeights[dim]) || 0
+      const missing = !(wsum > 0 && totalW > 0 && wsum >= totalW * 0.5) || weight <= 0
+      dims[dim] = {
+        label: V4_DIM_LABELS[dim],
+        score: missing ? null : round(sum / wsum, 2),
+        weight: round(weight, 1),
+        coverage: round(totalW > 0 ? (wsum / totalW) * 100 : 0, 0),
+        missing,
+        items
+      }
+      if (!missing) {
+        baseSum += (sum / wsum) * weight
+        baseW += weight
+      }
+    }
+
+    const base = baseW > 0 ? baseSum / baseW : null
+    const winMod = p.is_win || p.team === 'blue' ? 1 + winDelta : 1 - winDelta
+    const rawFinal = base == null ? null : base * winMod
+    const calMean = cal && cal.mean && isFinite(cal.mean[position]) ? Number(cal.mean[position]) : null
+    const posK = cal && cal.k && Number(cal.k[position]) > 0 ? Number(cal.k[position]) : 1
+    const calTarget =
+      cal && cal.targetByPos && Number(cal.targetByPos[position]) > 0
+        ? Number(cal.targetByPos[position])
+        : cal && Number(cal.target) > 0
+          ? Number(cal.target)
+          : V4_TARGET
+    const standard = calMean == null ? rawFinal : calTarget + (rawFinal - calMean) * posK
+    const final = standard == null ? null : clamp(round(standard, 1), 0, 10)
+    const grade = gradeOf(final)
+
+    p.comprehensive_score = final
+    p.score_u = standard == null ? null : round(standard, 3)
+    p.grade = grade.letter
+    p.grade_label = grade.label
+    p.tags = buildTagsV4(p, scoreMap, heroClass)
+    p.score_detail = {
+      v: 4,
+      version: V4_VERSION,
+      position,
+      base: round(base, 2),
+      raw: rawFinal == null ? null : round(rawFinal, 2),
+      u: p.score_u,
+      posK: round(posK, 3),
+      posMean: calMean == null ? null : round(calMean, 2),
+      target: calTarget,
+      score: final,
+      grade: grade.letter,
+      gradeLabel: grade.label,
+      winDelta,
+      mods: { win: round(winMod, 3), heroClass: heroClass || null },
+      dims
+    }
+  }
+
+  // 本局排名：用未截断的 u，显示分只做展示
+  const sorted = [...players].sort((a, b) => (b.score_u == null ? -1e9 : b.score_u) - (a.score_u == null ? -1e9 : a.score_u))
+  sorted.forEach((p, i) => {
+    p.match_rank = i + 1
+  })
+  // 胜负方各一个 MVP（只写进本模型的结果，不动原始 is_mvp）
+  const sides = {}
+  for (const p of players) {
+    if (p.score_u == null) continue
+    const key = p.is_win || p.team === 'blue' ? 'win' : 'lose'
+    if (!sides[key] || p.score_u > sides[key].score_u) sides[key] = p
+  }
+  for (const key of Object.keys(sides)) {
+    sides[key].mvp_side = key
+    if (sides[key].score_detail) sides[key].score_detail.mvp = true
+  }
+
+  return players
+}
+
+/**
+ * v4 标定：分位点 P82/P60/P40/P18 + n÷(n+20) 混合，对位线强制对称
+ * @param {Array} rows [{ position, damageRatio, damageConversion, ... }]
+ */
+function buildV4Calibration(rows) {
+  const metrics = {}
+  for (const key of V4_METRIC_KEYS) metrics[key] = {}
+  const positions = [...POSITIONS, DEFAULT_POSITION]
+  const grouped = {}
+  for (const r of rows || []) {
+    const pos = r.position || DEFAULT_POSITION
+    ;(grouped[pos] = grouped[pos] || []).push(r)
+  }
+  const samples = {}
+  const skipped = []
+  for (const pos of positions) {
+    const list = grouped[pos] || []
+    samples[pos] = list.length
+    for (const key of V4_METRIC_KEYS) {
+      const def = v4DefaultLines(key, pos)
+      metrics[key][pos] = def ? def.map((v) => round(v, 3)) : null
+      if (list.length < V4_MIN_SAMPLES) continue
+      const vals = list.map((r) => r[key]).filter((v) => v != null && isFinite(v)).map(Number)
+      if (vals.length < V4_MIN_SAMPLES) {
+        skipped.push(`${pos}·${V4_METRIC_LABELS[key]}`)
+        continue
+      }
+      vals.sort((a, b) => a - b)
+      const pct = V4_CALIB_PCTS.map((q) => percentile(vals, q))
+      const obs = key === 'deathShare' ? [pct[3], pct[2], pct[1], pct[0]] : pct
+      const w = vals.length / (vals.length + V4_BLEND_N)
+      metrics[key][pos] = def.map((d, i) => round(d + w * (obs[i] - d), 3))
+    }
+  }
+  // 对位线强制对称：±(S 与 |C| 均值) 为外线，±(A 与 |B| 均值) 为内线
+  for (const key of ['laneGoldDiff', 'laneDamageDiff']) {
+    for (const pos of positions) {
+      const l = metrics[key][pos]
+      if (!l) continue
+      const outer = (l[0] + Math.abs(l[3])) / 2
+      const inner = (l[1] + Math.abs(l[2])) / 2
+      metrics[key][pos] = [round(outer, 3), round(inner, 3), round(-inner, 3), round(-outer, 3)]
+    }
+  }
+  return {
+    version: V4_VERSION,
+    method: 'quantile-blend',
+    pcts: V4_CALIB_PCTS,
+    blend_n: V4_BLEND_N,
+    min_samples: V4_MIN_SAMPLES,
+    metrics,
+    samples,
+    skipped
+  }
+}
+
 /**
  * 评分模型注册表
  * 每个模型只负责「同一份基础数据（击杀/经济/伤害/承伤/插眼…）→ 分数」这一段，
@@ -655,6 +1182,13 @@ const MODELS = {
     version: '3.0',
     desc: '位置公平校准：四维加权 + 本库温和标定 + 位置内重标，保留部分旧版位置差距',
     compute: null
+  },
+  optimized: {
+    id: 'optimized',
+    label: '优化模型',
+    version: '4.0',
+    desc: '9 项独立指标：输出/承伤/作战/视野/对位五维，阈值取本库分位点，缺失维度不计',
+    compute: computeV4MatchMetrics
   }
 }
 let ACTIVE_MODEL_ID = 'default'
@@ -926,6 +1460,26 @@ module.exports = {
   currentModelId,
   listModels,
   resolveTemplates,
-  round
+  round,
+  // 优化模型 4.0
+  V4_VERSION,
+  V4_DIM_ORDER,
+  V4_DIM_LABELS,
+  V4_DIM_METRICS,
+  V4_DIM_WEIGHTS,
+  V4_SUB_WEIGHTS,
+  V4_THRESHOLDS,
+  V4_METRIC_LABELS,
+  V4_METRIC_KEYS,
+  V4_TARGET,
+  V4_TARGET_SD,
+  V4_K_MIN,
+  V4_K_MAX,
+  computeV4MatchMetrics,
+  buildV4Calibration,
+  setV4Calibration,
+  getV4Calibration,
+  v4ThresholdsOf,
+  scoreV4Indicator
 }
 

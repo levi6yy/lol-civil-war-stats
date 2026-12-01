@@ -140,7 +140,7 @@
               <span v-if="row.person_name && row.display_name !== row.person_name" class="muted" style="font-size: 11px">
                 ({{ row.display_name }})
               </span>
-              <span v-if="row.is_mvp" style="color: #ffd166">★</span>
+              <span v-if="row.is_mvp || isModelMvp(row)" style="color: #ffd166">★</span>
             </template>
           </el-table-column>
           <el-table-column label="英雄" width="90" prop="champion_name" />
@@ -179,6 +179,15 @@
           </el-table-column>
           <el-table-column label="参团" width="66">
             <template #default="{ row }">{{ pct(row.team_participation) }}</template>
+          </el-table-column>
+          <el-table-column label="死亡占比" width="80">
+            <template #default="{ row }">{{ pct(sdRaw(row, 'deathShare')) }}</template>
+          </el-table-column>
+          <el-table-column label="对位经济差" width="92">
+            <template #default="{ row }">{{ diffText(sdRaw(row, 'laneGoldDiff')) }}</template>
+          </el-table-column>
+          <el-table-column label="对位伤害差" width="92">
+            <template #default="{ row }">{{ diffText(sdRaw(row, 'laneDamageDiff')) }}</template>
           </el-table-column>
           <el-table-column label="评分" width="92">
             <template #default="{ row }">
@@ -364,6 +373,37 @@ function avgScore(row) {
   const list = (row.details || []).map((d) => Number(d.comprehensive_score)).filter((v) => Number.isFinite(v) && v > 0)
   if (!list.length) return null
   return list.reduce((a, b) => a + b, 0) / list.length
+}
+
+// 从 score_detail 里取某项指标的原始值（优化模型 4.0 的派生指标只存在这里）
+function sdRaw(row, key) {
+  if (!row || !row.score_detail) return null
+  try {
+    const d = typeof row.score_detail === 'string' ? JSON.parse(row.score_detail) : row.score_detail
+    for (const dim of Object.keys(d.dims || {})) {
+      for (const it of d.dims[dim].items || []) if (it.key === key) return it.raw
+    }
+  } catch (e) {
+    return null
+  }
+  return null
+}
+
+function isModelMvp(row) {
+  if (!row || !row.score_detail) return false
+  try {
+    const d = typeof row.score_detail === 'string' ? JSON.parse(row.score_detail) : row.score_detail
+    return !!d.mvp
+  } catch (e) {
+    return false
+  }
+}
+
+// 对位差：正数表示压过对面，单位百分点
+function diffText(v) {
+  if (v == null || v === '' || Number.isNaN(Number(v))) return '—'
+  const n = Number(v)
+  return `${n > 0 ? '+' : ''}${fmt(n, 1)}`
 }
 
 async function load() {
