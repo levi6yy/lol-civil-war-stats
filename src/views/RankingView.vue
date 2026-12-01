@@ -23,7 +23,7 @@
             <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
           </el-select>
           <el-input-number v-model="minGames" :min="1" :max="50" size="small" style="width: 110px" @change="load" />
-          <span class="muted" style="font-size: 12px">最少场次（默认 4，避免 1~2 场的样本占前排）</span>
+          <span class="muted" style="font-size: 12px">最少场次（默认 6，避免场次太少的样本占前排）</span>
           <span style="flex: 1"></span>
           <el-button size="small" @click="exportRanking">导出排行榜</el-button>
         </div>
@@ -245,7 +245,7 @@ const metric = ref('avg_score')
 const order = ref('desc')
 const position = ref('')
 const season = ref('all')
-const minGames = ref(4)
+const minGames = ref(6)
 const rows = ref([])
 const seasons = ref([])
 const drawer = ref(false)
