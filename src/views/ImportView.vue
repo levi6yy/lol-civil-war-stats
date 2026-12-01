@@ -8,6 +8,14 @@
     </div>
 
     <div class="page-body">
+      <!-- 全局上传提示：粘贴/拖拽后立刻能看到状态，不用盯着卡片 -->
+      <div v-if="uploading" class="up-global">
+        <span class="up-spin"></span>
+        <span>
+          正在上传「{{ slotLabel(uploadSlot) }}」截图
+          {{ uploadPct[uploadSlot] >= 0 ? uploadPct[uploadSlot] + '%' : '…' }}
+        </span>
+      </div>
       <!-- 上传区 / 文字录入区 -->
       <div class="card">
         <div class="card-title">
@@ -513,6 +521,9 @@ const accountPersonMap = ref({})
 const avatarBusy = ref(false)
 // 上传进度：null=空闲，-1=不确定进度，0~100=百分比
 const uploadPct = reactive({ base: null, adv: null })
+// 正在上传的区域（用于顶部全局提示）
+const uploadSlot = computed(() => (uploadPct.base !== null ? 'base' : uploadPct.adv !== null ? 'adv' : null))
+const uploading = computed(() => !!uploadSlot.value)
 const showOcr = ref(false)
 const ocrList = ref([])
 const zoomVisible = ref(false)
@@ -607,7 +618,9 @@ async function uploadToSlot(slot, file) {
 
 async function onPaste(e) {
   const items = Array.from(e.clipboardData?.items || [])
-  const item = items.find((i) => i.type && i.type.startsWith('image/'))
+  // 有的环境里 item.type 是空的，改为按 kind=file 再看 file.type
+  let item = items.find((i) => i.type && i.type.startsWith('image/'))
+  if (!item) item = items.find((i) => i.kind === 'file' && i.getAsFile && /^image\//.test(i.getAsFile()?.type || ''))
   if (!item) return
   e.preventDefault()
   const slot = !baseImg.value ? 'base' : 'adv'
@@ -1084,7 +1097,18 @@ async function save() {
     }
     if (res?.ok) {
       const fuzzy = res.player_matches || []
-      ElMessage.success(`已入库：对局 #${res.match_id}`)
+      // 用真实对局数，不要拿自增 id 当序号（删过对局时 id 会比实际条数大）
+      let total = null
+      try {
+        total = (await db('listMatches', { limit: 1 }))?.total ?? null
+      } catch (e) {
+        total = null
+      }
+      ElMessage.success(
+        total != null
+          ? `已入库，当前共 ${total} 局（记录编号 #${res.match_id}）`
+          : `已入库：对局 #${res.match_id}`
+      )
       if (fuzzy.length) {
         ElMessage({
           message: `已自动关联历史选手：${fuzzy.map((f) => `${f.from} → ${f.to}`).join('，')}`,
