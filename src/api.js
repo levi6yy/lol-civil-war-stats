@@ -136,6 +136,9 @@ function installWebApi() {
       }
       return ids
     },
+    async pickFiles(multiple = true) {
+      return pickFiles(multiple)
+    },
     async uploadFile(file, onProgress) {
       return uploadOne(file, onProgress)
     },

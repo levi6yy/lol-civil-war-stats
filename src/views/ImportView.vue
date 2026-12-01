@@ -11,10 +11,7 @@
       <!-- 全局上传提示：粘贴/拖拽后立刻能看到状态，不用盯着卡片 -->
       <div v-if="uploading" class="up-global">
         <span class="up-spin"></span>
-        <span>
-          正在上传「{{ slotLabel(uploadSlot) }}」截图
-          {{ uploadPct[uploadSlot] >= 0 ? uploadPct[uploadSlot] + '%' : '…' }}
-        </span>
+        <span>「{{ slotLabel(uploadSlot) }}」{{ upText(uploadSlot) }}</span>
       </div>
       <!-- 上传区 / 文字录入区 -->
       <div class="card">
@@ -43,9 +40,7 @@
                 @drop.prevent="onDrop($event, 'base')"
               >
                 <div v-if="uploadPct.base !== null" class="up-mask">
-                  <div class="up-text">
-                    上传中{{ uploadPct.base >= 0 ? ' ' + uploadPct.base + '%' : '…' }}
-                  </div>
+                  <div class="up-text">{{ upText('base') }}</div>
                   <div class="up-bar">
                     <i :style="{ width: (uploadPct.base > 0 ? uploadPct.base : 8) + '%' }"></i>
                   </div>
@@ -77,9 +72,7 @@
                 @drop.prevent="onDrop($event, 'adv')"
               >
                 <div v-if="uploadPct.adv !== null" class="up-mask">
-                  <div class="up-text">
-                    上传中{{ uploadPct.adv >= 0 ? ' ' + uploadPct.adv + '%' : '…' }}
-                  </div>
+                  <div class="up-text">{{ upText('adv') }}</div>
                   <div class="up-bar">
                     <i :style="{ width: (uploadPct.adv > 0 ? uploadPct.adv : 8) + '%' }"></i>
                   </div>
@@ -599,6 +592,15 @@ function setSlotImage(slot, path, dataUrl) {
 
 const slotLabel = (slot) => (slot === 'base' ? '基础数据' : '高阶数据')
 
+// 上传状态的文字：-1 = 不确定进度，100 = 已传完正在等服务端确认
+function upText(slot) {
+  const p = uploadPct[slot]
+  if (p === null || p === undefined) return ''
+  if (p < 0) return '上传中…'
+  if (p >= 100) return '已传完，等服务器确认…'
+  return `上传中 ${p}%`
+}
+
 // 带进度地上传一张图到指定区域
 async function uploadToSlot(slot, file) {
   uploadPct[slot] = 0
@@ -625,7 +627,12 @@ async function onPaste(e) {
   e.preventDefault()
   const slot = !baseImg.value ? 'base' : 'adv'
   // 网页版优先用剪贴板里的 File 直接上传，比 navigator.clipboard.read() 快很多
-  const file = item.getAsFile ? item.getAsFile() : null
+  let file = item.getAsFile ? item.getAsFile() : null
+  // 个别浏览器（如夸克）拿不到 item 的 File，退回 clipboardData.files
+  if (!file) {
+    const list = Array.from(e.clipboardData?.files || [])
+    file = list.find((f) => /^image\//.test(f.type || '')) || null
+  }
   if (file && api.uploadFile) {
     await uploadToSlot(slot, file)
     return
@@ -646,6 +653,13 @@ async function onPaste(e) {
 
 async function pick(slot) {
   if (recognizing.value) return
+  // 网页版走「选文件 → 直接上传」，这样才有进度；桌面版仍走原生选图
+  if (api.pickFiles && api.uploadFile) {
+    const files = await api.pickFiles(false)
+    if (!files || !files.length) return
+    await uploadToSlot(slot, files[0])
+    return
+  }
   const paths = await api.pickImages()
   if (!paths.length) return
   await setImage(slot, paths[0])
