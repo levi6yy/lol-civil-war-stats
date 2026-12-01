@@ -1454,6 +1454,8 @@ function getSettings() {
       out[r.key] = r.value
     }
   }
+  // 排行榜默认最少场次（管理员可在数据管理页调整），没设置过就用 6
+  if (out.ranking_min_games == null) out.ranking_min_games = 6
   return out
 }
 

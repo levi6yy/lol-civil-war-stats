@@ -135,6 +135,24 @@
             </div>
           </div>
 
+          <div v-if="isAdmin" class="card">
+            <div class="card-title">
+              排行榜设置
+              <span class="hint">控制排行榜默认显示的最少场次</span>
+            </div>
+            <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
+              <el-input-number v-model="rankMinGames" :min="1" :max="50" size="small" style="width: 120px" />
+              <span class="muted" style="font-size: 12px">场</span>
+              <el-button size="small" type="primary" :loading="rankMinSaving" @click="saveRankMinGames">保存</el-button>
+              <span class="muted" style="font-size: 11.5px">
+                打开「综合排行榜」时用这个值过滤，低于该场次的选手不进榜（当前 {{ rankMinSaved }} 场）
+              </span>
+            </div>
+            <div class="muted" style="font-size: 11.5px; margin-top: 8px">
+              榜单页顶部仍可临时调整，只影响当次查看；这里保存的是所有人打开时看到的默认值。
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-title">
               评分 {{ (scoreInfo.model || {}).label }} · {{ (scoreInfo.model || {}).version }}
@@ -352,6 +370,29 @@ const tuning = reactive({ posKeep: 30, winMod: 8 })
 const modelPick = ref('default')
 const modelSaving = ref(false)
 
+// 排行榜默认最少场次（写进 settings.ranking_min_games）
+const rankMinGames = ref(6)
+const rankMinSaved = ref(6)
+const rankMinSaving = ref(false)
+
+async function saveRankMinGames() {
+  const v = Number(rankMinGames.value)
+  if (!v || v < 1) {
+    ElMessage.warning('最少场次至少为 1')
+    return
+  }
+  rankMinSaving.value = true
+  try {
+    await db('saveSettings', { ranking_min_games: v })
+    rankMinSaved.value = v
+    ElMessage.success(`排行榜默认最少场次已设为 ${v} 场`)
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e?.message || e))
+  } finally {
+    rankMinSaving.value = false
+  }
+}
+
 async function applyModel() {
   modelSaving.value = true
   try {
@@ -493,6 +534,9 @@ async function loadAll() {
   syncTuningFromInfo()
   const s = await db('getSettings')
   applyWeightsFromSettings(s.weights)
+  const rmg = Number(s.ranking_min_games)
+  rankMinSaved.value = rmg > 0 ? rmg : 6
+  rankMinGames.value = rankMinSaved.value
 }
 
 /** 读设置里的权重：v3 直接用，旧版（v2 文档口径/更早）一律回落默认 v3 */

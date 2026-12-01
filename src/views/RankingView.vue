@@ -25,7 +25,7 @@
             <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
           </el-select>
           <el-input-number v-model="minGames" :min="1" :max="50" size="small" style="width: 110px" @change="load" />
-          <span class="muted" style="font-size: 12px">最少场次（默认 6，避免场次太少的样本占前排）</span>
+          <span class="muted" style="font-size: 12px">最少场次（默认 {{ defaultMinGames }}，避免场次太少的样本占前排）</span>
           <span style="flex: 1"></span>
           <el-button size="small" @click="exportRanking">导出排行榜</el-button>
         </div>
@@ -294,6 +294,8 @@ const order = ref('desc')
 const position = ref('')
 const season = ref('all')
 const minGames = ref(6)
+// 管理员设置的默认值，仅用于文案提示；用户在页面上的临时调整不影响它
+const defaultMinGames = ref(6)
 const rows = ref([])
 const seasons = ref([])
 const drawer = ref(false)
@@ -430,6 +432,17 @@ async function exportRanking() {
 
 onMounted(async () => {
   seasons.value = await db('listSeasons')
+  // 最少场次默认值由管理员在数据管理页设置（settings.ranking_min_games），没设置过为 6
+  try {
+    const st = await db('getSettings')
+    const rmg = Number(st && st.ranking_min_games)
+    if (rmg > 0) {
+      minGames.value = rmg
+      defaultMinGames.value = rmg
+    }
+  } catch (e) {
+    /* 读不到就用 6 */
+  }
   try {
     const info = await db('scoringInfo')
     modelId.value = (info && info.model && info.model.id) || 'default'
