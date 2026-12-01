@@ -359,6 +359,9 @@ function fillYear(mt, now = new Date()) {
  * 双图合并：以行为主（同局两张图行序一致），并用「评价分 + 尾部编号」校验
  */
 function mergeParsed(base, advanced, now = new Date()) {
+  // 只上传一张截图时 advanced 为 null，这里兜底成空对象，避免读 meta 报错
+  base = base || {}
+  advanced = advanced || {}
   const warnings = []
   const basePlayers = (base && base.players) || []
   const advPlayers = (advanced && advanced.players) || []

@@ -113,7 +113,12 @@ function pythonPath() {
 
 function runPy(script, args, timeoutMs = 180000) {
   return new Promise((resolve, reject) => {
-    const p = spawn(pythonPath(), [script, ...args], { cwd: ROOT, windowsHide: true })
+    const p = spawn(pythonPath(), [script, ...args], {
+      cwd: ROOT,
+      windowsHide: true,
+      // 强制子进程用 UTF-8 输出，否则 Windows 默认代码页会把中文变成乱码
+      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+    })
     let out = ''
     let err = ''
     const timer = setTimeout(() => {

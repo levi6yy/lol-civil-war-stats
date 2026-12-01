@@ -22,11 +22,20 @@ req.json:
 """
 import os
 import sys
+import io
 import json
 import glob
 import time
 import numpy as np
 import cv2
+
+# Windows 下 stdout 默认跟随系统代码页（cp936），Node 那边按 UTF-8 解码会变成乱码，
+# 这里强制 UTF-8，保证英雄名/选手名直接可读
+try:
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+except Exception:
+    pass
 
 SIZE = 96
 COARSE = 40
