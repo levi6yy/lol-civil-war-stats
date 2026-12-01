@@ -9,7 +9,7 @@
 npm install
 
 # 2. 构建前端（产物输出到 web/public）
-npm run build:web --silent   # 等价于 vite build --outDir web/public
+npx vite build --outDir web/public   # 等价于 npm run web:build
 
 # 3. 启动服务（默认 8080 端口）
 npm run web
@@ -19,6 +19,18 @@ npm run web
 
 首次访问时账号库是空的：**第一个注册的账号自动成为管理员**（左下角「登录」弹窗里有注册入口）。之后要加管理员，在「管理员账号」页面新建即可。
 
+想跳过注册直接指定初始管理员，首次启动时带上环境变量（只在账号库为空时生效）：
+
+```bash
+# Windows PowerShell
+$env:ADMIN_USER="levi6y"; $env:ADMIN_PASS="你的密码"; node web/server.js
+
+# Linux
+ADMIN_USER=levi6y ADMIN_PASS='你的密码' node web/server.js
+```
+
+密码只存在 `web/data/users.json`（scrypt 加盐哈希），不要写进代码或仓库。
+
 ## 二、数据存哪
 
 | 内容 | 位置 |
@@ -27,7 +39,7 @@ npm run web
 | 账号 | `web/data/users.json`（scrypt 加盐哈希，不存明文） |
 | 会话签名密钥 | `web/data/secret.key`（首次启动自动生成，删了所有人需要重新登录） |
 | 上传的截图 | `web/data/uploads/` |
-| 初始数据库 | `web/seed/civilwar.db`（仅在 data 目录里没有库时复制过去） |
+| 初始数据库 | `web/seed/civilwar.db`（随仓库附带，仅在 data 目录里没有库时复制过去） |
 
 换成别的目录：`DATA_DIR=/var/lib/civilwar node web/server.js`
 
@@ -97,3 +109,4 @@ server {
 - 分数口径完全一致，桌面版的库可以直接放到 `web/seed/` 或 `web/data/` 里继续用；
 - 网页版新增了 `users.json`、`uploads/`，**原始数据库结构没动**；
 - 桌面版仍然可用：`npm run dist` 打包，`npm run dev` 调试。
+
