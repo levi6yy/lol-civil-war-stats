@@ -102,6 +102,32 @@ server {
 
 一定要上 HTTPS（Cookie 带了 HttpOnly + SameSite=Lax，明文传输时密码裸奔）。
 
+### 没有公网 IP？用 Tailscale Funnel 拿固定域名
+
+家里/公司宽带没有公网 IP，又不想每次换链接，可以用 Tailscale Funnel，地址形如 `https://<机器名>.<tailnet>.ts.net`，重启不变：
+
+```powershell
+winget install Tailscale.Tailscale
+tailscale up --hostname civilwar        # 按提示在浏览器里授权
+# 首次需要在后台开启 Funnel（命令会给出链接），然后：
+tailscale funnel --bg 8080
+tailscale funnel status                 # 确认映射生效
+```
+
+Funnel 只暴露 8080 一个端口，底层是 HTTPS，不需要备案和证书。当前部署就是这套：
+`https://civilwar.tail75ab77.ts.net`
+
+配套的三个计划任务（都在 SYSTEM 账户、开机自启）：
+
+| 任务 | 作用 |
+| --- | --- |
+| `CivilWarStats-Server` | 用系统 Node 跑 `web/server.js`，监听 8080 |
+| `CivilWarStats-Tunnel` | 早期的 Cloudflare 快速隧道，已停用，留作备用 |
+| `CivilWarStats-Watchdog` | 每 2 分钟检查服务、Tailscale、Funnel 和公网可达性，异常自动拉起 |
+
+看门狗脚本是 `web/watchdog.ps1`，日志在 `C:\ProgramData\civilwar\watchdog.log`。
+
+
 ## 七、和桌面版的关系
 
 同一套评分引擎（`electron/metrics.js`、`electron/db.js`）被网页版直接复用，所以：
