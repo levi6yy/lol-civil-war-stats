@@ -34,6 +34,14 @@
                 @dragleave="overSlot = ''"
                 @drop.prevent="onDrop($event, 'base')"
               >
+                <div v-if="uploadPct.base !== null" class="up-mask">
+                  <div class="up-text">
+                    上传中{{ uploadPct.base >= 0 ? ' ' + uploadPct.base + '%' : '…' }}
+                  </div>
+                  <div class="up-bar">
+                    <i :style="{ width: (uploadPct.base > 0 ? uploadPct.base : 8) + '%' }"></i>
+                  </div>
+                </div>
                 <template v-if="baseImg">
                   <div class="dz-cover">
                     <img :src="baseImg.dataUrl" />
@@ -60,6 +68,14 @@
                 @dragleave="overSlot = ''"
                 @drop.prevent="onDrop($event, 'adv')"
               >
+                <div v-if="uploadPct.adv !== null" class="up-mask">
+                  <div class="up-text">
+                    上传中{{ uploadPct.adv >= 0 ? ' ' + uploadPct.adv + '%' : '…' }}
+                  </div>
+                  <div class="up-bar">
+                    <i :style="{ width: (uploadPct.adv > 0 ? uploadPct.adv : 8) + '%' }"></i>
+                  </div>
+                </div>
                 <template v-if="advImg">
                   <div class="dz-cover">
                     <img :src="advImg.dataUrl" />
@@ -175,7 +191,13 @@
           </el-col>
           <el-col :span="4">
             <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">赛季</div>
-            <el-select v-model="meta.season" size="small" style="width: 100%">
+            <el-select
+              v-model="meta.season"
+              size="small"
+              style="width: 100%"
+              clearable
+              :placeholder="seasons.length ? '不记录赛季' : '暂无赛季'"
+            >
               <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
             </el-select>
           </el-col>
@@ -489,6 +511,8 @@ const suggestions = ref({})
 const personNames = ref([])
 const accountPersonMap = ref({})
 const avatarBusy = ref(false)
+// 上传进度：null=空闲，-1=不确定进度，0~100=百分比
+const uploadPct = reactive({ base: null, adv: null })
 const showOcr = ref(false)
 const ocrList = ref([])
 const zoomVisible = ref(false)
@@ -545,7 +569,11 @@ async function loadPersonMeta() {
 onMounted(async () => {
   champions.value = await db('listChampions')
   championOptions.value = buildChampionIndex(champions.value)
-  seasons.value = await db('listSeasons')
+  const sl = (await db('listSeasons')) || []
+  seasons.value = sl
+  // 库里没有 default 赛季时不要硬凑一个，留空由用户自己选
+  const names = sl.map((s) => s.name)
+  meta.season = names.includes('default') ? 'default' : ''
   suggestions.value = await db('championSuggestions')
   await loadPersonMeta()
   document.addEventListener('paste', onPaste)
@@ -553,21 +581,53 @@ onMounted(async () => {
 
 onUnmounted(() => document.removeEventListener('paste', onPaste))
 
+function setSlotImage(slot, path, dataUrl) {
+  if (slot === 'base') baseImg.value = { path, dataUrl }
+  else advImg.value = { path, dataUrl }
+}
+
+const slotLabel = (slot) => (slot === 'base' ? '基础数据' : '高阶数据')
+
+// 带进度地上传一张图到指定区域
+async function uploadToSlot(slot, file) {
+  uploadPct[slot] = 0
+  try {
+    const id = await api.uploadFile(file, (p) => {
+      uploadPct[slot] = p
+    })
+    const dataUrl = await api.readImageDataUrl(id)
+    setSlotImage(slot, id, dataUrl)
+    ElMessage.success(`已上传到「${slotLabel(slot)}」区`)
+  } catch (err) {
+    ElMessage.warning(err.message || '上传失败')
+  } finally {
+    uploadPct[slot] = null
+  }
+}
+
 async function onPaste(e) {
-  const items = e.clipboardData?.items || []
-  const hasImage = Array.from(items).some((i) => i.type.startsWith('image/'))
-  if (!hasImage) return
+  const items = Array.from(e.clipboardData?.items || [])
+  const item = items.find((i) => i.type && i.type.startsWith('image/'))
+  if (!item) return
   e.preventDefault()
+  const slot = !baseImg.value ? 'base' : 'adv'
+  // 网页版优先用剪贴板里的 File 直接上传，比 navigator.clipboard.read() 快很多
+  const file = item.getAsFile ? item.getAsFile() : null
+  if (file && api.uploadFile) {
+    await uploadToSlot(slot, file)
+    return
+  }
+  uploadPct[slot] = -1
   try {
     const info = await api.readClipboardImage()
     const [dest] = await api.importImages([info.path])
     const dataUrl = await api.readImageDataUrl(dest)
-    const slot = !baseImg.value ? 'base' : 'adv'
-    if (slot === 'base') baseImg.value = { path: dest, dataUrl }
-    else advImg.value = { path: dest, dataUrl }
-    ElMessage.success(`已粘贴到「${slot === 'base' ? '基础数据' : '高阶数据'}」区`)
+    setSlotImage(slot, dest, dataUrl)
+    ElMessage.success(`已粘贴到「${slotLabel(slot)}」区`)
   } catch (err) {
     ElMessage.warning(err.message || '剪贴板读取失败')
+  } finally {
+    uploadPct[slot] = null
   }
 }
 
@@ -599,14 +659,7 @@ async function onDrop(e, slot) {
     return
   }
   if (api.uploadFile) {
-    try {
-      const id = await api.uploadFile(f)
-      const dataUrl = await api.readImageDataUrl(id)
-      if (slot === 'base') baseImg.value = { path: id, dataUrl }
-      else advImg.value = { path: id, dataUrl }
-    } catch (err) {
-      ElMessage.warning(err.message || '上传失败')
-    }
+    await uploadToSlot(slot, f)
     return
   }
   ElMessage.warning('没能读取到图片路径，请改用「点击选择」或 Ctrl+V 粘贴')
@@ -705,6 +758,20 @@ async function applyResult(parsed) {
     pos_from: p.position ? 'manual' : '',
     pos_conf: null
   }))
+  // 关键数字没识别出来时说清楚，免得以为"数据丢了"
+  const lack = (fn) => rows.value.filter(fn).length
+  const miss = []
+  if (lack((r) => r.kills == null || r.deaths == null || r.assists == null)) miss.push(`KDA ${lack((r) => r.kills == null || r.deaths == null || r.assists == null)} 人`)
+  if (lack((r) => r.gold == null)) miss.push(`金钱 ${lack((r) => r.gold == null)} 人`)
+  if (lack((r) => r.damage == null)) miss.push(`英雄伤害 ${lack((r) => r.damage == null)} 人`)
+  if (lack((r) => r.damage_taken == null)) miss.push(`承受伤害 ${lack((r) => r.damage_taken == null)} 人`)
+  if (miss.length) {
+    warnings.value = [
+      ...warnings.value,
+      `这些字段没识别到：${miss.join('，')}。可以直接在表格里补；也可以确认一下是不是把「高阶数据」截图放到了基础数据的位置（基础图才有 KDA / 金钱 / 英雄伤害）。`
+    ]
+  }
+
   recalcPreview()
 }
 

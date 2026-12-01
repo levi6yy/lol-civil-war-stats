@@ -34,7 +34,6 @@
         <div class="muted-line">
           {{ auth.server ? '网页版 · 数据存服务器' : '本地离线运行 · 数据不上传' }}
         </div>
-        <div style="word-break: break-all; margin-top: 4px; opacity: 0.7">{{ dataDir }}</div>
       </div>
     </aside>
 

@@ -73,16 +73,36 @@ function pickFiles(multiple = true) {
   })
 }
 
-async function uploadOne(file) {
-  const r = await fetch('/api/upload', {
-    method: 'POST',
-    headers: { 'Content-Type': file.type || 'application/octet-stream', 'x-filename': encodeURIComponent(file.name || 'shot.png') },
-    credentials: 'same-origin',
-    body: file
+async function uploadOne(file, onProgress) {
+  // 用 XHR 而不是 fetch，才能拿到上传进度
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', '/api/upload')
+    xhr.withCredentials = true
+    xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+    xhr.setRequestHeader('x-filename', encodeURIComponent(file.name || 'shot.png'))
+    if (xhr.upload && typeof onProgress === 'function') {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      try {
+        const j = JSON.parse(xhr.responseText || '{}')
+        if (xhr.status < 200 || xhr.status >= 300 || !j.ok) {
+          reject(new Error(j.error || `上传失败（HTTP ${xhr.status}）`))
+          return
+        }
+        if (typeof onProgress === 'function') onProgress(100)
+        resolve(j.id)
+      } catch (e) {
+        reject(new Error('上传返回解析失败'))
+      }
+    }
+    xhr.onerror = () => reject(new Error('上传失败，请检查网络'))
+    xhr.ontimeout = () => reject(new Error('上传超时，请重试'))
+    xhr.send(file)
   })
-  const j = await r.json()
-  if (!r.ok || !j.ok) throw new Error(j.error || '上传失败')
-  return j.id
 }
 
 function installWebApi() {
@@ -116,8 +136,8 @@ function installWebApi() {
       }
       return ids
     },
-    async uploadFile(file) {
-      return uploadOne(file)
+    async uploadFile(file, onProgress) {
+      return uploadOne(file, onProgress)
     },
     async importImages(paths) {
       // 网页版上传时已经落到服务器，这里原样返回
