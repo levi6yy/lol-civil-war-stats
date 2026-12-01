@@ -2,7 +2,7 @@
   "name": "lol-civil-war-stats",
   "version": "2.0.0",
   "description": "英雄联盟内战战绩统计系统",
-  "author": "刘洋",
+  "author": "levi6yy",
   "private": true,
   "main": "electron/main.js",
   "scripts": {
@@ -77,11 +77,10 @@
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "内战助手"
     }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/levi6yy/lol-civil-war-stats.git"
   }
 }
-
-
-
-
-
-
