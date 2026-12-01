@@ -43,17 +43,19 @@
               <span :class="'rank-' + ($index + 1)">{{ $index + 1 }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="选手" min-width="170" fixed="left">
+          <el-table-column label="选手" min-width="196" fixed="left">
             <template #default="{ row }">
-              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-                <span style="font-weight: 600">{{ row.name || row.display_name || row.player_id }}</span>
-                <el-tag v-if="row.person_id" size="small" effect="plain" type="warning">
-                  {{ (row.accounts || []).length }} 个账号
-                </el-tag>
-                <span v-else class="muted" style="font-size: 11px">未绑定</span>
-              </div>
-              <div v-if="(row.accounts || []).length > 1" class="muted" style="font-size: 11px">
-                {{ row.accounts.join(' / ') }}
+              <div class="player-cell">
+                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                  <span style="font-weight: 600">{{ row.name || row.display_name || row.player_id }}</span>
+                  <el-tag v-if="row.person_id" size="small" effect="plain" type="warning">
+                    {{ (row.accounts || []).length }} 个账号
+                  </el-tag>
+                  <span v-else class="muted" style="font-size: 11px">未绑定</span>
+                </div>
+                <div v-if="(row.accounts || []).length > 1" class="muted account-line">
+                  {{ accountText(row) }}
+                </div>
               </div>
             </template>
           </el-table-column>
@@ -332,6 +334,13 @@ function metricText(row) {
 
 function pct(v) {
   return v == null ? '—' : fmt(v, 1) + '%'
+}
+
+// 账号列表只展示前两个，多的折成 +N，避免撑破冻结列
+function accountText(row) {
+  const list = row.accounts || []
+  if (list.length <= 2) return list.join(' / ')
+  return `${list.slice(0, 2).join(' / ')} +${list.length - 2}`
 }
 
 async function load() {
