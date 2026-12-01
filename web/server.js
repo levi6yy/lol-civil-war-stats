@@ -4,6 +4,7 @@ const http = require('http')
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const zlib = require('zlib')
 const { spawn } = require('child_process')
 
 const ROOT = path.join(__dirname, '..')
@@ -22,13 +23,26 @@ const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
 const PORT = Number(process.env.PORT || 8080)
 
 // ---------------- 基础工具 ----------------
+function acceptsGzip(req) {
+  return !!req && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
+}
+
 function json(res, code, body) {
-  const data = JSON.stringify(body)
-  res.writeHead(code, {
+  const raw = Buffer.from(JSON.stringify(body), 'utf8')
+  // 大于 1KB 的 JSON 走 gzip，手机端拉列表/详情明显更快
+  const gz = raw.length > 1024 && acceptsGzip(res.req)
+  const data = gz ? zlib.gzipSync(raw) : raw
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff'
-  })
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Length': data.length
+  }
+  if (gz) {
+    headers['Content-Encoding'] = 'gzip'
+    headers['Vary'] = 'Accept-Encoding'
+  }
+  res.writeHead(code, headers)
   res.end(data)
 }
 
@@ -90,7 +104,21 @@ function serveFile(res, file, cache = 'no-cache') {
     return
   }
   const stat = fs.statSync(file)
-  res.writeHead(200, { 'Content-Type': mimeOf(file), 'Content-Length': stat.size, 'Cache-Control': cache })
+  const type = mimeOf(file)
+  const compressible = /^(text\/|application\/(json|javascript|xml)|image\/svg)/.test(type)
+  if (compressible && stat.size > 1024 && acceptsGzip(res.req)) {
+    const gz = zlib.gzipSync(fs.readFileSync(file))
+    res.writeHead(200, {
+      'Content-Type': type,
+      'Content-Length': gz.length,
+      'Content-Encoding': 'gzip',
+      'Vary': 'Accept-Encoding',
+      'Cache-Control': cache
+    })
+    res.end(gz)
+    return
+  }
+  res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Cache-Control': cache })
   fs.createReadStream(file).pipe(res)
 }
 

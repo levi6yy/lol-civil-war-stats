@@ -47,9 +47,10 @@
           </div>
         </el-col>
 
-        <el-col :span="17">
+        <el-col :span="17" v-loading="detailLoading && !!detail" element-loading-text="正在加载选手详情…">
           <div v-if="!detail" class="card">
-            <div class="empty-tip">左侧选择一名选手查看详情</div>
+            <el-skeleton v-if="detailLoading" :rows="6" animated />
+            <div v-else class="empty-tip">左侧选择一名选手查看详情</div>
           </div>
           <template v-else>
             <div class="card player-head">
@@ -431,6 +432,9 @@ const players = ref([])
 const keyword = ref('')
 const current = ref('')
 const detail = ref(null)
+const detailLoading = ref(false)
+const detailCache = new Map()
+let detailSeq = 0
 const seasons = ref([])
 const season = ref('all')
 const modelId = ref('default')
@@ -554,14 +558,30 @@ function detailParams(key) {
     : { playerId: key.replace(/^A:/, ''), season: season.value, model: modelId.value }
 }
 
+async function fetchDetail(key) {
+  const cacheKey = `${key}|${season.value}|${modelId.value}`
+  const cached = detailCache.get(cacheKey)
+  // 已看过的选手先秒开缓存，再后台刷新一次，避免重复等待
+  if (cached) detail.value = cached
+  const seq = ++detailSeq
+  detailLoading.value = !cached
+  try {
+    const data = await db('playerDetail', detailParams(key))
+    detailCache.set(cacheKey, data)
+    if (seq === detailSeq) detail.value = data
+  } finally {
+    if (seq === detailSeq) detailLoading.value = false
+  }
+}
+
 async function select(row) {
   current.value = typeof row === 'string' ? row : row.group_key
-  detail.value = await db('playerDetail', detailParams(current.value))
+  await fetchDetail(current.value)
 }
 
 async function reload() {
   if (!current.value) return
-  detail.value = await db('playerDetail', detailParams(current.value))
+  await fetchDetail(current.value)
 }
 
 async function changeModel(v) {

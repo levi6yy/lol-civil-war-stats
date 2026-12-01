@@ -1301,10 +1301,13 @@ function playerDetail({ personId, playerId, season = 'all', model } = {}) {
     ORDER BY games DESC, wins DESC, d.champion_name
   `
   const historySql = `
-    SELECT d.*, m.match_time, m.duration, m.team_red_kills, m.team_blue_kills, m.season,
+    SELECT d.detail_id, d.match_id, d.player_id, d.champion_name, d.position,
+      d.is_win, d.is_mvp, d.kills, d.deaths, d.assists, d.damage, d.damage_taken,
+      d.team_participation, d.ward_placed, d.damage_ratio, d.tank_ratio,
+      d.damage_conversion, d.tank_conversion, d.kda_factor,
+      m.match_time, m.duration, m.season,
       ${ms.score} AS model_score, ${ms.rank} AS model_rank,
-      COALESCE(d.detail_${suffix}, d.score_detail) AS model_detail,
-      (SELECT GROUP_CONCAT(dd.champion_name, ' / ') FROM match_details dd WHERE dd.match_id = m.match_id AND dd.is_win = d.is_win) AS ally_champions
+      COALESCE(d.detail_${suffix}, d.score_detail) AS model_detail
     ${baseFrom}
     WHERE ${scopeSql} ${seasonCond}
     ORDER BY m.match_time DESC, m.match_id DESC LIMIT 200
