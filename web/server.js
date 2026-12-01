@@ -95,8 +95,20 @@ function serveFile(res, file, cache = 'no-cache') {
 }
 
 // ---------------- OCR / 头像匹配（可选依赖 python） ----------------
+// 依次尝试：环境变量 OCR_PYTHON → 项目自带便携运行时 → 项目 .venv → 系统 PATH
+// （计划任务以 SYSTEM 身份启动时，用户级 PATH 里的 python 不可见，所以必须用项目内的解释器）
+let cachedPy = null
 function pythonPath() {
-  return process.env.OCR_PYTHON || (process.platform === 'win32' ? 'python' : 'python3')
+  if (process.env.OCR_PYTHON) return process.env.OCR_PYTHON
+  if (cachedPy) return cachedPy
+  const win = process.platform === 'win32'
+  const candidates = win
+    ? [path.join(ROOT, 'python-runtime', 'python.exe'), path.join(ROOT, '.venv', 'Scripts', 'python.exe')]
+    : [path.join(ROOT, '.venv', 'bin', 'python3'), path.join(ROOT, 'python-runtime', 'bin', 'python3')]
+  for (const c of candidates) {
+    if (fs.existsSync(c)) { cachedPy = c; return c }
+  }
+  return win ? 'python' : 'python3'
 }
 
 function runPy(script, args, timeoutMs = 180000) {
