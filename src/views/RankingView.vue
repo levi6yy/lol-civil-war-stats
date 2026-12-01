@@ -7,8 +7,8 @@
       <el-tag v-else size="small" effect="plain">当前：默认模型 3.0 · 关键数据为四维口径</el-tag>
       <span style="flex: 1"></span>
       <el-radio-group v-model="modelId" size="small" @change="changeModel">
-        <el-radio-button label="default">3.0 四维</el-radio-button>
-        <el-radio-button label="optimized">4.0 九项</el-radio-button>
+        <el-radio-button value="default">3.0 四维</el-radio-button>
+        <el-radio-button value="optimized">4.0 九项</el-radio-button>
       </el-radio-group>
     </div>
 

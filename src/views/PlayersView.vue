@@ -5,8 +5,8 @@
       <span class="page-desc">两套评分模型各自一版视图：3.0 看四维口径，4.0 看九项指标</span>
       <span style="flex: 1"></span>
       <el-radio-group v-model="modelId" size="small" @change="changeModel">
-        <el-radio-button label="default">默认模型 3.0</el-radio-button>
-        <el-radio-button label="optimized">优化模型 4.0</el-radio-button>
+        <el-radio-button value="default">默认模型 3.0</el-radio-button>
+        <el-radio-button value="optimized">优化模型 4.0</el-radio-button>
       </el-radio-group>
     </div>
 
