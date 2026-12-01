@@ -150,6 +150,72 @@ function headerKeySet(cols) {
 }
 
 /**
+ * 表头没被 OCR 认出来时，用数据列本身反推缺失的列。
+ * 常见情况：「评价」表头是灰色小字，深色底上经常整块漏识别，
+ * 但下面的 12.0 / 10.3 这些数值都读到了，导致整列丢失、双图对齐也失败。
+ */
+function inferColumns(sec, imgW) {
+  const numericCols = sec.headerCols.filter((c) => NUMERIC_KEYS.includes(c.key))
+  if (!sec.rows.length) return
+  const firstColX = numericCols.length ? Math.min(...numericCols.map((c) => c.x)) : imgW * 0.62
+  // 只统计真正有选手名的行，避免把装饰行算进分母
+  const bodyRows = sec.rows.filter((r) =>
+    r.blocks.some((b) => b.x < firstColX - 30 && b.right < firstColX - 10 && !isLeftZone(b, imgW))
+  )
+  const rowsForInfer = bodyRows.length ? bodyRows : sec.rows
+  if (!rowsForInfer.length) return
+
+  const orphans = []
+  for (const r of rowsForInfer) {
+    for (const b of r.blocks) {
+      if (b.x < firstColX - 30) continue
+      if (parseNumber(b.text) == null && parsePercent(b.text) == null) continue
+      // 列名本身不算数据
+      if (COLUMN_ALIASES.some((d) => d.words.some((w) => normText(b.text) === normText(w)))) continue
+      let minD = Infinity
+      for (const c of numericCols) minD = Math.min(minD, Math.abs(b.x - c.x))
+      if (minD <= 45) continue
+      orphans.push({ x: b.x, y: r.y, text: b.text })
+    }
+  }
+  if (!orphans.length) return
+
+  orphans.sort((a, b) => a.x - b.x)
+  const clusters = []
+  for (const o of orphans) {
+    const last = clusters[clusters.length - 1]
+    if (last && Math.abs(o.x - last.x) <= 25) {
+      if (!last.ys.has(Math.round(o.y / 8))) {
+        last.ys.add(Math.round(o.y / 8))
+        last.items.push(o)
+        last.x = last.items.reduce((s, it) => s + it.x, 0) / last.items.length
+      }
+    } else {
+      clusters.push({ x: o.x, items: [o], ys: new Set([Math.round(o.y / 8)]) })
+    }
+  }
+
+  const needMin = Math.max(2, Math.ceil(rowsForInfer.length * 0.5))
+  for (const cl of clusters) {
+    if (cl.items.length < needMin) continue
+    const texts = cl.items.map((it) => it.text)
+    const nums = texts.map((t) => parseNumber(t))
+    const isScore = texts.filter((t) => /^\d{1,2}(?:\.\d+)?$/.test(String(t).replace(/\s+/g, '')) && parseFloat(t) <= 20).length / texts.length >= 0.7
+    const isPct = texts.filter((t) => parsePercent(t) != null).length / texts.length >= 0.7
+    const isBig = nums.filter((n) => n != null && n >= 3000).length / texts.length >= 0.7
+    const isSmallInt = nums.filter((n) => n != null && Number.isInteger(n) && n >= 0 && n <= 100).length / texts.length >= 0.7
+    const taken = (k) => sec.headerCols.some((c) => c.key === k)
+    let def = null
+    if (!taken('score') && isScore) def = { key: 'score', type: 'score' }
+    else if (!taken('participation') && isPct) def = { key: 'participation', type: 'percent' }
+    else if (!taken('damage_taken') && isBig) def = { key: 'damage_taken', type: 'number' }
+    else if (!taken('ward') && isSmallInt) def = { key: 'ward', type: 'int' }
+    if (!def) continue
+    sec.headerCols.push({ key: def.key, type: def.type, x: cl.x, text: `(inferred ${def.key})`, inferred: true })
+  }
+}
+
+/**
  * 解析单张截图为「按阵营分段的选手行」
  */
 function parseScreenshot(ocrResult) {
@@ -209,6 +275,12 @@ function parseScreenshot(ocrResult) {
       // 阵营标题行里的总击杀/总经济等杂项，仅做参考
       rawHeader: cur.row.blocks.map((b) => b.text).join(' ')
     })
+  }
+
+  // 表头漏识别时，从数据列反推（必须在解析选手行之前）
+  for (const sec of sections) {
+    inferColumns(sec, imgW)
+    sec.headerSignature = headerKeySet(sec.headerCols)
   }
 
   // 每个阵营解析选手行
@@ -404,6 +476,12 @@ function mergeParsed(base, advanced, now = new Date()) {
           alignInfo = 'fuzzy'
         }
       }
+      // 3) 两张图都缺「评价」时上面的对齐方式全都失效，按行号兜底（同局两张图行序一致）
+      if (!match && same && !used.has(idx) && aList.length === bList.length) {
+        match = same
+        matchIdx = idx
+        alignInfo = 'index'
+      }
       if (match) used.add(matchIdx)
       if (match && alignInfo === 'fuzzy') {
         warnings.push(`选手 ${bp.name_text} 的对应关系为模糊匹配，请确认`)
@@ -591,10 +669,12 @@ function applyCellResults(parsed, cells) {
   let filled = 0
   for (const cell of cells || []) {
     if (!cell.text) continue
-    // 小字号单数字放大后置信度通常只有 0.3 左右，两种预处理结果一致时放宽到 0.25
-    const agree = cell.agree === true
-    if (cell.score < 0.5 && !(agree && cell.score >= 0.25)) continue
     const [team, orderStr, key] = String(cell.id).split(':')
+    // 小字号单数字放大后置信度通常只有 0.3 左右，两种预处理结果一致时放宽到 0.25；
+    // 插眼列是单个 1~2 位数字（0~60），公差更大，单独再放宽一档
+    const agree = cell.agree === true
+    const singleDigitWard = key === 'ward' && /^\d$/.test(String(cell.text).replace(/\s+/g, ''))
+    if (cell.score < 0.5 && !(agree && cell.score >= 0.25) && !(singleDigitWard && cell.score >= 0.15)) continue
     const p = byId[`${team}:${orderStr}`]
     const col = numCols[`${team}:${key}`]
     if (!p || !col) continue
