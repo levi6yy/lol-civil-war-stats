@@ -41,7 +41,8 @@ const ADMIN_ACTIONS = [
   'updateChampion',
   'deleteChampion',
   'addSeason',
-  'deleteSeason'
+  'deleteSeason',
+  'updateMatchSeason'
 ]
 
 const ACTION_ROLE = {}

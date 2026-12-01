@@ -323,6 +323,7 @@ function registerIpc() {
     'listSeasons',
     'addSeason',
     'deleteSeason',
+    'updateMatchSeason',
     'getSettings',
     'saveSettings',
     'recalcAll',

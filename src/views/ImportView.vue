@@ -575,9 +575,9 @@ onMounted(async () => {
   championOptions.value = buildChampionIndex(champions.value)
   const sl = (await db('listSeasons')) || []
   seasons.value = sl
-  // 库里没有 default 赛季时不要硬凑一个，留空由用户自己选
+  // 默认选中赛季列表里的第一个（按 season_id 排序），没有赛季时留空由用户自己填
   const names = sl.map((s) => s.name)
-  meta.season = names.includes('default') ? 'default' : ''
+  meta.season = names.length ? names[0] : ''
   suggestions.value = await db('championSuggestions')
   await loadPersonMeta()
   document.addEventListener('paste', onPaste)

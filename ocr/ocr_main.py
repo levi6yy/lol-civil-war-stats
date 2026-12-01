@@ -128,10 +128,114 @@ def _cell_variants(crop):
     return a, b
 
 
+_WARD_OFFSETS = (-8, -4, 0, 4, 8)
+_WARD_WIDTHS = (44, 56, 68)
+
+
+def _digits_of(text):
+    """只留数字：OCR 常带出全角数字、货币符号或标点，插眼列只可能是 0~99 的整数"""
+    t = normalize(str(text or ""))
+    return "".join(ch for ch in t if ch.isdigit())
+
+
+def ocr_ward_cells(rects):
+    """插眼列专用：单个数字（尤其 8/9）在原图里又小又暗，整图检测和单次裁剪识别经常漏。
+    这里对每个单元格做多种偏移/宽度/放大预处理，识别结果按票数+置信度投票。
+    """
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    engine = get_engine()
+    recognizer = engine.text_recognizer
+    cache = {}
+    jobs = []
+    metas = []
+    boxes = {}
+    for r in rects:
+        path = r.get("path")
+        if path not in cache:
+            cache[path] = Image.open(path).convert("RGB")
+            cache[path].load()
+        im = cache[path]
+        cx, cy = float(r["x"]), float(r["y"])
+        for dx in _WARD_OFFSETS:
+            for w in _WARD_WIDTHS:
+                box = (
+                    max(0, int(cx + dx - w / 2)),
+                    max(0, int(cy - 13)),
+                    min(im.width, int(cx + dx + w / 2)),
+                    min(im.height, int(cy + 13)),
+                )
+                if box[2] - box[0] < 8 or box[3] - box[1] < 8:
+                    continue
+                crop = im.crop(box)
+                a = crop.resize((crop.width * 6, crop.height * 6), Image.LANCZOS)
+                c = (
+                    ImageOps.autocontrast(crop.convert("L"))
+                    .resize((crop.width * 8, crop.height * 8), Image.LANCZOS)
+                    .convert("RGB")
+                )
+                jobs.append(np.array(a)[:, :, ::-1])
+                metas.append(r.get("id"))
+                jobs.append(np.array(c)[:, :, ::-1])
+                metas.append(r.get("id"))
+                boxes[r.get("id")] = box
+
+    if not jobs:
+        return []
+    res, _ = recognizer(jobs)
+    votes = {}
+    for idx, item in enumerate(res or []):
+        cid = metas[idx] if idx < len(metas) else None
+        if cid is None or not item:
+            continue
+        text, score = _digits_of(item[0]), float(item[1])
+        if not text or len(text) > 2 or int(text) > 99:
+            continue
+        votes.setdefault(cid, []).append((text, score))
+
+    out = []
+    for r in rects:
+        cid = r.get("id")
+        vs = votes.get(cid) or []
+        if not vs:
+            continue
+        weight = {}
+        count = {}
+        for text, score in vs:
+            weight[text] = weight.get(text, 0.0) + score
+            count[text] = count.get(text, 0) + 1
+        ranked = sorted(weight.items(), key=lambda kv: (-kv[1], -count[kv[0]]))
+        best, best_w = ranked[0]
+        second_w = ranked[1][1] if len(ranked) > 1 else 0.0
+        total_w = sum(weight.values()) or 1.0
+        share = best_w / total_w
+        # 票数过半且明显领先才采信，避免猜错
+        if count[best] < 3 or share < 0.5 or best_w <= second_w * 1.5:
+            continue
+        out.append(
+            {
+                "id": cid,
+                "text": best,
+                "score": round(best_w / max(1, count[best]), 3),
+                "alt": ranked[1][0] if len(ranked) > 1 else "",
+                "agree": share >= 0.5,
+                "votes": count[best],
+                "share": round(share, 3),
+                "box": list(boxes.get(cid, (0, 0, 0, 0))),
+            }
+        )
+    return out
+
+
 def ocr_rects(rects):
     """定点补识别：对主识别漏掉的小数字单元格做局部裁剪 + 放大 + 单行识别"""
     import numpy as np
     from PIL import Image
+
+    wardship = [r for r in (rects or []) if r.get("key") == "ward"]
+    others = [r for r in (rects or []) if r.get("key") != "ward"]
+    rects = others
 
     engine = get_engine()
     recognizer = engine.text_recognizer
@@ -162,7 +266,7 @@ def ocr_rects(rects):
 
     out = []
     if not metas:
-        return out
+        return ocr_ward_cells(wardship)
     res_a, _ = recognizer(imgs_a)
     res_b, _ = recognizer(imgs_b)
     for meta, ra, rb in zip(metas, res_a or [], res_b or []):
@@ -185,6 +289,7 @@ def ocr_rects(rects):
                 "box": meta["box"],
             }
         )
+    out.extend(ocr_ward_cells(wardship))
     return out
 
 

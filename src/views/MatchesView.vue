@@ -58,8 +58,32 @@
               <span class="mono tag-win">{{ row.team_blue_kills }}</span>
             </template>
           </el-table-column>
-          <el-table-column label="赛季" width="100">
-            <template #default="{ row }">{{ row.season }}</template>
+          <el-table-column label="赛季" width="120">
+            <template #default="{ row }">
+              <el-select
+                v-if="editingSeasonId === row.match_id"
+                v-model="seasonDraft"
+                size="small"
+                filterable
+                allow-create
+                default-first-option
+                style="width: 104px"
+                @change="commitSeason(row)"
+                @visible-change="(v) => !v && (editingSeasonId = null)"
+              >
+                <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+              </el-select>
+              <el-tag
+                v-else
+                size="small"
+                effect="plain"
+                :style="isAdmin ? 'cursor: pointer' : ''"
+                :title="isAdmin ? '点击修改赛季' : ''"
+                @click="startSeasonEdit(row)"
+              >
+                {{ row.season || 'default' }}
+              </el-tag>
+            </template>
           </el-table-column>
           <el-table-column label="选手阵容" min-width="360">
             <template #default="{ row }">
@@ -431,6 +455,33 @@ async function openDetail(row) {
 }
 
 const editOpen = ref(false)
+// 列表里直接改赛季
+const editingSeasonId = ref(null)
+const seasonDraft = ref('')
+
+function startSeasonEdit(row) {
+  if (!isAdmin.value) return
+  editingSeasonId.value = row.match_id
+  seasonDraft.value = row.season || 'default'
+}
+
+async function commitSeason(row) {
+  const val = String(seasonDraft.value || '').trim()
+  editingSeasonId.value = null
+  if (!val || val === row.season) return
+  try {
+    await db('updateMatchSeason', { matchId: row.match_id, season: val })
+    row.season = val
+    seasons.value = (await db('listSeasons')) || []
+    ElMessage.success(`赛季已改为「${val}」`)
+    // 当前正按赛季筛选时，改完可能就不在列表里了，重新拉一次
+    if (filters.season !== 'all') await load()
+    emit('changed')
+  } catch (e) {
+    ElMessage.error('修改赛季失败：' + (e?.message || e))
+  }
+}
+
 const editRows = ref([])
 const editMeta = ref({ match_time: '', duration: 0, season: '', notes: '' })
 const saving = ref(false)

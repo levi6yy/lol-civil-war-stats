@@ -670,15 +670,21 @@ function applyCellResults(parsed, cells) {
   for (const cell of cells || []) {
     if (!cell.text) continue
     const [team, orderStr, key] = String(cell.id).split(':')
+    // 插眼只可能是 0~99 的整数，OCR 常带出全角数字/货币符号，先把非数字剔掉
+    let raw = String(cell.text)
+    if (key === 'ward') {
+      const digits = raw.replace(/[^\d]/g, '')
+      if (!digits || digits.length > 2) continue
+      raw = digits
+    }
     // 小字号单数字放大后置信度通常只有 0.3 左右，两种预处理结果一致时放宽到 0.25；
     // 插眼列是单个 1~2 位数字（0~60），公差更大，单独再放宽一档
     const agree = cell.agree === true
-    const singleDigitWard = key === 'ward' && /^\d$/.test(String(cell.text).replace(/\s+/g, ''))
+    const singleDigitWard = key === 'ward' && /^\d$/.test(raw)
     if (cell.score < 0.5 && !(agree && cell.score >= 0.25) && !(singleDigitWard && cell.score >= 0.15)) continue
     const p = byId[`${team}:${orderStr}`]
     const col = numCols[`${team}:${key}`]
     if (!p || !col) continue
-    const raw = cell.text
     let valid = false
     if (key === 'kda') valid = !!parseKDA(raw)
     else if (col.type === 'percent') valid = parsePercent(raw) != null

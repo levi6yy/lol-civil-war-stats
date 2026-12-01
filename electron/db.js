@@ -1412,6 +1412,20 @@ function addSeason(name) {
   return { ok: true }
 }
 
+// 只改一局的赛季（对局列表里直接编辑用），不动其他字段、不触发重算
+function updateMatchSeason({ matchId, season } = {}) {
+  const id = Number(matchId)
+  if (!id) throw new Error('缺少对局 ID')
+  const existed = one('SELECT match_id FROM matches WHERE match_id = ?', [id])
+  if (!existed) throw new Error('对局不存在')
+  const n = String(season || '').trim() || 'default'
+  // 新赛季名自动登记到赛季表，筛选下拉里立刻能选到
+  run('INSERT OR IGNORE INTO seasons (name, create_time) VALUES (?, ?)', [n, nowStr()])
+  run('UPDATE matches SET season = ? WHERE match_id = ?', [n, id])
+  save()
+  return { ok: true, match_id: id, season: n }
+}
+
 function deleteSeason(name) {
   const n = String(name || '').trim()
   if (!n) throw new Error('赛季名称不能为空')
@@ -2007,6 +2021,7 @@ module.exports = {
   listSeasons,
   addSeason,
   deleteSeason,
+  updateMatchSeason,
   getSettings,
   saveSettings,
   recalcAll,
