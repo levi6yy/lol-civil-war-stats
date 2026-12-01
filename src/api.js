@@ -221,6 +221,42 @@ export const ui = reactive({ focusPlayer: null, focusPerson: null })
 
 export const db = (action, payload) => window.api.db(action, payload)
 
+// ---------------- 访客自选评分模型 ----------------
+// 每个浏览器各自记住想看 3.0 还是 4.0，互不影响，也不改服务器默认设置
+const VIEW_MODEL_KEY = 'cw_view_model'
+
+export function getViewModel() {
+  try {
+    const v = localStorage.getItem(VIEW_MODEL_KEY)
+    if (v === 'default' || v === 'optimized') return v
+  } catch (e) {
+    /* 隐私模式下拿不到 localStorage 就用默认 */
+  }
+  return null
+}
+
+export function setViewModel(id) {
+  if (id !== 'default' && id !== 'optimized') return
+  try {
+    localStorage.setItem(VIEW_MODEL_KEY, id)
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+/** 没选过时跟随管理员设置的默认模型 */
+export async function resolveViewModel() {
+  const saved = getViewModel()
+  if (saved) return saved
+  try {
+    const info = await db('scoringInfo')
+    return (info && info.model && info.model.id) || 'default'
+  } catch (e) {
+    return 'default'
+  }
+}
+
+
 export const POSITIONS = ['上单', '打野', '中单', 'ADC', '辅助']
 
 export const METRICS = [
@@ -247,8 +283,21 @@ export const METRICS = [
   { key: 'mvp_count', label: 'MVP次数', unit: '次', digits: 0 }
 ]
 
+// 优化模型 4.0 的九项关键指标（只有选 4.0 视图时出现在排序下拉里）
+export const V4_METRICS = [
+  { key: 'v4_damage_ratio', label: '伤害占比', unit: '%', digits: 1, kind: 'pct' },
+  { key: 'v4_damage_conversion', label: '伤转率', unit: '', digits: 2 },
+  { key: 'v4_tank_ratio', label: '承伤占比', unit: '%', digits: 1, kind: 'pct' },
+  { key: 'v4_participation', label: '参团率', unit: '%', digits: 1, kind: 'pct' },
+  { key: 'v4_kda', label: '标准KDA', unit: '', digits: 2 },
+  { key: 'avg_death_share', label: '死亡占比', unit: '%', digits: 1, kind: 'pct' },
+  { key: 'v4_ward_per_min', label: '分钟插眼', unit: '', digits: 2 },
+  { key: 'avg_lane_gold_diff', label: '对位经济差', unit: '', digits: 1 },
+  { key: 'avg_lane_damage_diff', label: '对位伤害差', unit: '', digits: 1 }
+]
+
 export function metricDef(key) {
-  return METRICS.find((m) => m.key === key) || METRICS[0]
+  return METRICS.find((m) => m.key === key) || V4_METRICS.find((m) => m.key === key) || METRICS[0]
 }
 
 export function fmt(v, digits = 1, fallback = '—') {

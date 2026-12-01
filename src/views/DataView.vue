@@ -29,8 +29,7 @@
               </div>
             </div>
             <div class="muted" style="font-size: 11.5px; margin-top: 10px; word-break: break-all">
-              时间范围：{{ overview.matches?.first || '—' }} ～ {{ overview.matches?.last || '—' }}<br />
-              数据库文件：{{ dbInfo.file }}
+              时间范围：{{ overview.matches?.first || '—' }} ～ {{ overview.matches?.last || '—' }}
             </div>
             <div style="margin-top: 10px">
               <el-button v-if="isAdmin && !isWeb" size="small" @click="openDataDir">打开数据目录</el-button>
@@ -101,8 +100,8 @@
         <el-col :span="12">
           <div v-if="canUseModel" class="card">
             <div class="card-title">
-              评分模型
-              <span class="hint">同一份基础数据，换一套打分口径</span>
+              默认展示模型
+              <span class="hint">新访客进来先看这套；访客也能在排行榜 / 选手详情自行切换</span>
             </div>
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap">
               <el-select v-model="modelPick" size="small" style="width: 224px">
@@ -127,8 +126,8 @@
               </span>
             </div>
             <div class="muted" style="font-size: 11.5px; margin-top: 8px">
-              {{ (scoreInfo.model || {}).desc }}。基础数据（击杀、经济、伤害、承伤、插眼等）完全共用，换模型只是重新算分，不动任何原始记录；
-              以后新增的模型会自动出现在这个下拉里。
+              {{ (scoreInfo.model || {}).desc }}。两套模型现在同时存在库里，切换只改「新访客默认看哪套」，不会覆盖另一套分数；
+              访客在页面上选过的模型会记在自己浏览器里，互不影响。
             </div>
             <div v-if="isOptimized" class="muted" style="font-size: 11.5px; margin-top: 4px">
               优化模型 4.0 的五维权重按位置固定（细则第七节），「评分 3.0 权重」面板只在默认模型下显示；想调四维权重请先切回默认模型。

@@ -11,6 +11,7 @@ const {
   gradeOf,
   buildCalibration,
   setCalibration,
+  getCalibration,
   setWinMod,
   getWinMod,
   setModel,
@@ -21,6 +22,7 @@ const {
   getV4Calibration,
   buildV4Calibration,
   scoreV4Indicator,
+  v4ThresholdsOf,
   V4_VERSION,
   V4_TARGET,
   V4_TARGET_SD,
@@ -175,7 +177,16 @@ function ensureColumns() {
     ['ward_per_min', 'REAL'],
     ['vision_gold', 'REAL'],
     ['assist_ratio', 'REAL'],
-    ['tags', 'TEXT']
+    ['tags', 'TEXT'],
+    // 两套评分模型并存：同一份基础数据，各自算分、各自落库，访客看哪套读哪套
+    ['score_default', 'REAL'],
+    ['score_optimized', 'REAL'],
+    ['rank_default', 'INTEGER'],
+    ['rank_optimized', 'INTEGER'],
+    ['detail_default', 'TEXT'],
+    ['detail_optimized', 'TEXT'],
+    ['tags_default', 'TEXT'],
+    ['tags_optimized', 'TEXT']
   ]
   let added = 0
   for (const [name, type] of add) {
@@ -220,19 +231,30 @@ async function init(dataDir) {
   const { detailAdded } = ensureColumns()
   ensureDefaults()
   save()
-  // 旧库升级：新增指标列后旧数据为空，启动时重算一次，避免图表/榜单出现空白
-  if (detailAdded > 0) {
-    try {
-      recalcAll()
-    } catch (e) {
-      console.error('升级后重算失败:', e.message)
-    }
-  }
   // 评分体系升级（1.x 归一化 → 2.0 阈值 → 3.0 位置校准）：整库重算，只更新评分/明细列
   try {
     ensureScoringReady()
   } catch (e) {
     console.error('评分体系升级重算失败:', e.message)
+  }
+  // 旧库升级 / 两套模型列没写全：启动时补齐（必须在标定载入之后算，否则分数会用文档阈值）
+  let needRecalc = detailAdded > 0
+  if (!needRecalc) {
+    try {
+      const miss = one(
+        'SELECT COUNT(*) AS c FROM match_details WHERE score_default IS NULL OR score_optimized IS NULL'
+      )
+      needRecalc = !!(miss && miss.c > 0)
+    } catch (e) {
+      needRecalc = true
+    }
+  }
+  if (needRecalc) {
+    try {
+      recalcAll()
+    } catch (e) {
+      console.error('升级后重算失败:', e.message)
+    }
   }
 }
 
@@ -265,6 +287,55 @@ function loadRuntime() {
   setWinMod(tuning.winMod != null ? clampNum(tuning.winMod, 0, 0.3) : WIN_DELTA)
   return { calib: s[keys.calib] || null, posK: POS_K, tuning }
 }
+
+// ---------------- 双模型并存 ----------------
+// 每个访客可以在页面上选 3.0 / 4.0，两套分数必须同时存在库里，不能互相覆盖。
+// 命名后缀：default → 3.0，optimized → 4.0。
+function modelSuffix(modelId) {
+  return modelId === 'optimized' ? 'optimized' : 'default'
+}
+
+/** 把运行时切到指定模型（标定、位置系数、胜负系数都跟着换） */
+function activateModelRuntime(modelId) {
+  const s = getSettings()
+  const id = modelId === 'optimized' ? 'optimized' : 'default'
+  const keys = calibKeysOf(id)
+  setModel(id)
+  if (id === 'optimized') {
+    setCalibration(null)
+    setV4Calibration(s[keys.calib] || null)
+  } else {
+    setV4Calibration(null)
+    setCalibration(s[keys.calib] || null)
+  }
+  POS_K = s[keys.pos] && s[keys.pos].k ? s[keys.pos] : null
+  const tuning = s.scoring_tuning || {}
+  CURRENT_POS_KEEP = id === 'optimized' ? 0 : tuning.posKeep != null ? clampNum(tuning.posKeep, 0, 1) : POS_KEEP
+  setWinMod(tuning.winMod != null ? clampNum(tuning.winMod, 0, 0.3) : WIN_DELTA)
+  return { weights: s.weights || DEFAULT_TEMPLATES, posK: POS_K }
+}
+
+function modelSql(modelId) {
+  const suffix = modelSuffix(modelId)
+  return {
+    score: `COALESCE(d.score_${suffix}, d.comprehensive_score)`,
+    rank: `COALESCE(d.rank_${suffix}, d.match_rank)`,
+    detail: `COALESCE(d.detail_${suffix}, d.score_detail)`,
+    tags: `COALESCE(d.tags_${suffix}, d.tags)`
+  }
+}
+
+function isValidModel(modelId) {
+  return modelId === 'default' || modelId === 'optimized'
+}
+
+/** 请求没带 model 时，用管理员设置的默认模型 */
+function resolveModel(modelId) {
+  if (isValidModel(modelId)) return modelId
+  const s = getSettings()
+  return isValidModel(s.scoring_model) ? s.scoring_model : 'default'
+}
+
 
 /**
  * 位置差保留比例 / 胜负系数是否与当前已标定结果不一致（一致才不用重算）
@@ -567,6 +638,9 @@ function saveMatch(payload) {
       fillDetailMetrics(matchId, pid, p)
     }
 
+    // 两套模型都要有分：重算本局，主模型刷新公共列，另一套写自己的列
+    recalcOne(matchId)
+
     db.run('COMMIT')
     save()
     return { ok: true, match_id: matchId, player_matches: playerMatches }
@@ -745,6 +819,8 @@ function updateMatch({ matchId, ...payload } = {}) {
       )
       fillDetailMetrics(matchId, pid, p)
     }
+    // 重建明细后按两套模型一起重算
+    recalcOne(matchId)
     db.run('COMMIT')
     save()
     return { ok: true }
@@ -765,54 +841,29 @@ function recalcOne(matchId) {
   if (!m) return 0
   const details = all('SELECT * FROM match_details WHERE match_id = ?', [matchId])
   if (!details.length) return 0
-  const settings = getSettings()
-  const players = details.map((d) => ({
-    team: d.is_win ? 'blue' : 'red',
-    is_win: d.is_win,
-    position: d.position,
-    champion_name: d.champion_name,
-    damage: d.damage,
-    damage_taken: d.damage_taken,
-    gold: d.gold,
-    kills: d.kills,
-    deaths: d.deaths,
-    assists: d.assists,
-    participation: d.team_participation,
-    ward: d.ward_placed
-  }))
-  computeMatchMetrics(players, settings.weights || {}, { duration: m.duration, calibK: POS_K })
-  details.forEach((d, i) => {
-    const p = players[i]
-    run(
-      `UPDATE match_details SET damage_ratio=?, tank_ratio=?, damage_conversion=?, tank_conversion=?,
-       kda_factor=?, comprehensive_score=?, match_rank=?, score_detail=?,
-       gold_ratio=?, damage_per_min=?, gold_per_min=?, damage_tank_ratio=?, economy_rate=?,
-       kill_participation=?, death_cost=?, ward_per_min=?, vision_gold=?, assist_ratio=?, tags=?
-       WHERE detail_id=?`,
-      [
-        p.damage_ratio ?? null,
-        p.tank_ratio ?? null,
-        p.damage_conversion ?? null,
-        p.tank_conversion ?? null,
-        p.kda_factor ?? null,
-        p.comprehensive_score ?? null,
-        p.match_rank ?? null,
-        JSON.stringify(p.score_detail || {}),
-        p.gold_ratio ?? null,
-        p.damage_per_min ?? null,
-        p.gold_per_min ?? null,
-        p.damage_tank_ratio ?? null,
-        p.economy_rate ?? null,
-        p.kill_participation ?? null,
-        p.death_cost ?? null,
-        p.ward_per_min ?? null,
-        p.vision_gold ?? null,
-        p.assist_ratio ?? null,
-        JSON.stringify(p.tags || []),
-        d.detail_id
-      ]
-    )
-  })
+  const active = currentModelId()
+  const models = [active, active === 'optimized' ? 'default' : 'optimized']
+  const snap = runtimeSnapshot()
+  for (const mid of models) {
+    const rt = activateModelRuntime(mid)
+    const players = details.map((d) => ({
+      team: d.is_win ? 'blue' : 'red',
+      is_win: d.is_win,
+      position: d.position,
+      champion_name: d.champion_name,
+      damage: d.damage,
+      damage_taken: d.damage_taken,
+      gold: d.gold,
+      kills: d.kills,
+      deaths: d.deaths,
+      assists: d.assists,
+      participation: d.team_participation,
+      ward: d.ward_placed
+    }))
+    computeMatchMetrics(players, rt.weights || {}, { duration: m.duration, calibK: POS_K })
+    details.forEach((d, i) => writeDetailScores(d.detail_id, players[i], mid, mid === active))
+  }
+  restoreRuntime(snap)
   return details.length
 }
 
@@ -911,7 +962,8 @@ const METRIC_COLUMNS = {
   avg_ward_per_min: 'g.avg_ward_per_min'
 }
 
-function buildGroupQuery({ season, position, champion, player, person, minGames = 1 }) {
+function buildGroupQuery({ season, position, champion, player, person, minGames = 1, model = 'default' } = {}) {
+  const scoreExpr = modelSql(model).score
   const where = []
   const params = []
   if (season && season !== 'all') {
@@ -957,7 +1009,7 @@ function buildGroupQuery({ season, position, champion, player, person, minGames 
       ROUND(AVG(d.damage), 0) AS avg_damage,
       ROUND(AVG(d.damage_taken), 0) AS avg_tank,
       ROUND(AVG(d.team_participation), 1) AS avg_participation,
-      ROUND(AVG(d.comprehensive_score), 1) AS avg_score,
+      ROUND(AVG(${scoreExpr}), 1) AS avg_score,
       SUM(d.is_mvp) AS mvp_count,
       ROUND(AVG(d.damage_ratio), 1) AS avg_damage_ratio,
       ROUND(AVG(d.tank_ratio), 1) AS avg_tank_ratio,
@@ -1082,10 +1134,11 @@ function attachAccounts(rows) {
  * 优化模型 4.0 的排行榜补充字段：死亡占比、对位经济差、对位伤害差只存在 score_detail，
  * 这里按同一个分组键聚合平均值（缺失样本不计入分母）。
  */
-function attachV4Stats(rows, whereSql, whereParams) {
+function attachV4Stats(rows, whereSql, whereParams, model = 'optimized') {
   if (!rows.length) return rows
+  const suffix = modelSuffix(model)
   const detail = all(
-    `SELECT ${GROUP_KEY_SQL} AS group_key, d.score_detail
+    `SELECT ${GROUP_KEY_SQL} AS group_key, COALESCE(d.detail_${suffix}, d.score_detail) AS score_detail
      FROM match_details d
      JOIN matches m ON m.match_id = d.match_id
      LEFT JOIN players p ON p.player_id = d.player_id
@@ -1129,13 +1182,14 @@ function attachV4Stats(rows, whereSql, whereParams) {
   return rows
 }
 
-function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
+function ranking({ metric = 'avg_score', order = 'desc', model, ...filters } = {}) {
+  const modelId = resolveModel(model)
   const col = METRIC_COLUMNS[metric] || 'avg_score'
-  const { sql, params, whereSql, whereParams } = buildGroupQuery(filters)
+  const { sql, params, whereSql, whereParams } = buildGroupQuery({ ...filters, model: modelId })
   const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC'
   const rows = all(`SELECT * FROM (${sql}) g ORDER BY ${col} ${dir} NULLS LAST, games DESC`, params)
   // 优化模型 4.0：排行分 = (n×均分 + m×6.5) ÷ (n+m)，出场不足 m 局不参与名次
-  if (currentModelId() === 'optimized') {
+  if (modelId === 'optimized') {
     const m = 5
     const prior = V4_TARGET
     for (const r of rows) {
@@ -1154,24 +1208,50 @@ function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
   attachAccounts(rows)
   attachChampions(rows, whereSql, whereParams)
   attachPositions(rows, whereSql, whereParams)
-  if (currentModelId() === 'optimized') attachV4Stats(rows, whereSql, whereParams)
+  if (modelId === 'optimized') attachV4Stats(rows, whereSql, whereParams, modelId)
+  // 4.0 的九项指标是解析明细算出来的，排序在内存里补一次
+  const v4Sort = [
+    'v4_damage_ratio', 'v4_damage_conversion', 'v4_tank_ratio', 'v4_participation', 'v4_kda',
+    'v4_ward_per_min', 'avg_death_share', 'avg_lane_gold_diff', 'avg_lane_damage_diff'
+  ]
+  if (modelId === 'optimized' && v4Sort.includes(metric)) {
+    rows.sort((a, b) => {
+      const av = a[metric]
+      const bv = b[metric]
+      if (av == null && bv == null) return 0
+      if (av == null) return 1
+      if (bv == null) return -1
+      return dir === 'ASC' ? Number(av) - Number(bv) : Number(bv) - Number(av)
+    })
+  }
   return rows.map((r) => ({
     ...r,
     name: r.person_name || displayOf(r.display_name) || r.account_id || r.player_id
   }))
 }
 
-function playerDetail({ personId, playerId, season = 'all' } = {}) {
+function playerDetail({ personId, playerId, season = 'all', model } = {}) {
   if (!personId && !playerId) throw new Error('缺少选手或账号信息')
-  const filters = { season }
+  const modelId = resolveModel(model)
+  const suffix = modelSuffix(modelId)
+  const ms = modelSql(modelId)
+  const filters = { season, model: modelId }
   if (personId) filters.person = personId
   else filters.player = playerId
 
-  const { sql, params } = buildGroupQuery(filters)
+  const { sql, params, whereSql, whereParams } = buildGroupQuery(filters)
   const summary = one(`SELECT * FROM (${sql}) g`, params)
   if (summary) {
     attachAccounts([summary])
     summary.name = summary.person_name || displayOf(summary.display_name) || summary.account_id || summary.player_id
+    if (modelId === 'optimized') {
+      attachV4Stats([summary], whereSql, whereParams, 'optimized')
+      const n = Number(summary.games) || 0
+      if (summary.avg_score != null) {
+        summary.rank_score = round((n * Number(summary.avg_score) + 5 * V4_TARGET) / (n + 5), 2)
+        summary.sample_enough = n >= 5
+      }
+    }
   }
 
   // 账号范围：按选手聚合时覆盖其名下所有账号，否则只看单个账号
@@ -1182,6 +1262,7 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
     JOIN matches m ON m.match_id = d.match_id
     LEFT JOIN players p ON p.player_id = d.player_id`
   const seasonCond = season && season !== 'all' ? 'AND m.season = ?' : ''
+  const seasonVal = season && season !== 'all' ? season : null
 
   const champSql = `
     SELECT d.champion_name,
@@ -1193,7 +1274,7 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
       ROUND(AVG(d.deaths), 1) avg_deaths,
       ROUND(AVG(d.assists), 1) avg_assists,
       ROUND(AVG(d.damage), 0) avg_damage,
-      ROUND(AVG(d.comprehensive_score), 1) avg_score,
+      ROUND(AVG(${ms.score}), 1) avg_score,
       ROUND(AVG(d.damage_ratio), 1) avg_damage_ratio
     ${baseFrom}
     WHERE ${scopeSql} ${seasonCond}
@@ -1205,13 +1286,24 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
       COUNT(*) games,
       SUM(d.is_win) wins,
       ROUND(SUM(d.is_win) * 100.0 / COUNT(*), 1) win_rate,
-      ROUND(AVG(d.comprehensive_score), 1) avg_score
+      ROUND(AVG(${ms.score}), 1) avg_score
     ${baseFrom}
     WHERE ${scopeSql} ${seasonCond}
     GROUP BY d.position ORDER BY games DESC
   `
+  // 位置 → 常用英雄（带个人胜率），用于位置擅长度右侧的英雄条
+  const posChampSql = `
+    SELECT COALESCE(d.position, '未分配') AS position, d.champion_name AS champion,
+      COUNT(*) games, SUM(d.is_win) wins
+    ${baseFrom}
+    WHERE ${scopeSql} ${seasonCond} AND d.champion_name IS NOT NULL AND d.champion_name <> ''
+    GROUP BY COALESCE(d.position, '未分配'), d.champion_name
+    ORDER BY games DESC, wins DESC, d.champion_name
+  `
   const historySql = `
     SELECT d.*, m.match_time, m.duration, m.team_red_kills, m.team_blue_kills, m.season,
+      ${ms.score} AS model_score, ${ms.rank} AS model_rank,
+      COALESCE(d.detail_${suffix}, d.score_detail) AS model_detail,
       (SELECT GROUP_CONCAT(dd.champion_name, ' / ') FROM match_details dd WHERE dd.match_id = m.match_id AND dd.is_win = d.is_win) AS ally_champions
     ${baseFrom}
     WHERE ${scopeSql} ${seasonCond}
@@ -1223,7 +1315,7 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
         `SELECT p.player_id, p.display_name, p.tag,
            COUNT(d.detail_id) games, SUM(d.is_win) wins,
            ROUND(SUM(d.is_win) * 100.0 / NULLIF(COUNT(d.detail_id), 0), 1) win_rate,
-           ROUND(AVG(d.comprehensive_score), 1) avg_score
+           ROUND(AVG(${ms.score}), 1) avg_score
          FROM players p LEFT JOIN match_details d ON d.player_id = p.player_id
          WHERE p.person_id = ?
          GROUP BY p.player_id ORDER BY games DESC`,
@@ -1231,7 +1323,126 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
       ).map((a) => ({ ...a, display_name: displayOf(a.display_name) || a.player_id }))
     : []
 
+  // 逐条解析当前模型的 score_detail：拿维度均分、九项原始值、英雄级九项
+  const detailRows = all(
+    `SELECT d.champion_name, COALESCE(d.detail_${suffix}, d.score_detail) AS model_detail
+     ${baseFrom} WHERE ${scopeSql} ${seasonCond}`,
+    scopeParams(seasonVal)
+  )
+  const dimAgg = {}
+  const metricAgg = {}
+  const champV4 = {}
+  const KEY_DIGITS = {
+    damageRatio: 1, tankRatio: 1, participation: 1, deathShare: 1, damageConversion: 2,
+    kda: 2, wardPerMin: 2, laneGoldDiff: 1, laneDamageDiff: 1
+  }
+  for (const r of detailRows) {
+    let d = null
+    try {
+      d = JSON.parse(r.model_detail)
+    } catch (_) {
+      continue
+    }
+    if (!d || !d.dims) continue
+    for (const [key, dim] of Object.entries(d.dims)) {
+      if (dim.score == null || !isFinite(dim.score)) continue
+      const a = (dimAgg[key] = dimAgg[key] || { key, label: dim.label, weight: dim.weight, sum: 0, n: 0 })
+      a.sum += Number(dim.score)
+      a.n++
+    }
+    for (const dim of Object.values(d.dims)) {
+      for (const it of dim.items || []) {
+        if (it.raw == null || !isFinite(Number(it.raw))) continue
+        const a = (metricAgg[it.key] = metricAgg[it.key] || { key: it.key, label: it.label, sum: 0, n: 0 })
+        a.sum += Number(it.raw)
+        a.n++
+        if (r.champion_name) {
+          const c = (champV4[r.champion_name] = champV4[r.champion_name] || {})
+          const b = (c[it.key] = c[it.key] || { sum: 0, n: 0 })
+          b.sum += Number(it.raw)
+          b.n++
+        }
+      }
+    }
+  }
+  const dimensions = Object.values(dimAgg).map((a) => ({
+    key: a.key,
+    label: a.label,
+    weight: a.weight,
+    score: round(a.sum / a.n, 2),
+    samples: a.n
+  }))
+  const v4Metrics = Object.values(metricAgg).map((a) => ({
+    key: a.key,
+    label: V4_METRIC_LABELS[a.key] || a.label,
+    value: round(a.sum / a.n, KEY_DIGITS[a.key] != null ? KEY_DIGITS[a.key] : 2),
+    samples: a.n
+  }))
+
+  const champions = all(champSql, scopeParams(seasonVal)).map((c) => {
+    const v = champV4[c.champion_name || ''] || {}
+    const pick = (k) => (v[k] && v[k].n ? round(v[k].sum / v[k].n, KEY_DIGITS[k] != null ? KEY_DIGITS[k] : 2) : null)
+    return {
+      ...c,
+      v4_damage_ratio: pick('damageRatio'),
+      v4_tank_ratio: pick('tankRatio'),
+      v4_participation: pick('participation'),
+      v4_kda: pick('kda'),
+      v4_death_share: pick('deathShare'),
+      v4_ward_per_min: pick('wardPerMin')
+    }
+  })
+
+  const posChampMap = {}
+  for (const it of all(posChampSql, scopeParams(seasonVal))) {
+    const arr = (posChampMap[it.position] = posChampMap[it.position] || [])
+    arr.push({
+      champion: it.champion,
+      games: it.games,
+      wins: it.wins,
+      win_rate: it.games ? round((it.wins * 100) / it.games, 1) : 0
+    })
+  }
+  const positions = all(positionSql, scopeParams(seasonVal)).map((p) => ({
+    ...p,
+    champions: (posChampMap[p.position] || []).slice(0, 3)
+  }))
+
+  const history = all(historySql, scopeParams(seasonVal)).map((h) => {
+    let d = null
+    try {
+      d = JSON.parse(h.model_detail)
+    } catch (_) {
+      d = null
+    }
+    const v4 = {}
+    if (d && d.dims) {
+      for (const dim of Object.values(d.dims)) {
+        for (const it of dim.items || []) v4[it.key] = it.raw
+      }
+    }
+    const out = { ...h, v4 }
+    delete out.model_detail
+    if (out.model_score != null) out.comprehensive_score = out.model_score
+    if (out.model_rank != null) out.match_rank = out.model_rank
+    delete out.model_score
+    delete out.model_rank
+    return out
+  })
+
+  // 4.0 页面的分档线：取该选手主位置在当前标定表里的 S/A/B/C 四条线
+  let v4Thresholds = null
+  if (modelId === 'optimized') {
+    const settings = getSettings()
+    const calib = settings.scoring_calib_optimized || null
+    const mainPos = positions.length ? positions[0].position : '未分路'
+    v4Thresholds = {}
+    for (const key of V4_METRIC_KEYS) v4Thresholds[key] = v4ThresholdsOf(key, mainPos, calib)
+    v4Thresholds.__position = mainPos
+  }
+
   return {
+    model: modelId,
     player: (() => {
       if (personId) {
         const per = one('SELECT * FROM persons WHERE person_id = ?', [personId])
@@ -1244,9 +1455,12 @@ function playerDetail({ personId, playerId, season = 'all' } = {}) {
     })(),
     accounts,
     summary,
-    champions: all(champSql, scopeParams(season && season !== 'all' ? season : null)),
-    positions: all(positionSql, scopeParams(season && season !== 'all' ? season : null)),
-    history: all(historySql, scopeParams(season && season !== 'all' ? season : null))
+    dimensions,
+    v4_metrics: v4Metrics,
+    v4_thresholds: v4Thresholds,
+    champions,
+    positions,
+    history
   }
 }
 
@@ -1501,7 +1715,21 @@ function previewMetrics({ players, duration } = {}) {
 }
 
 // 把一条明细算出来的派生指标/评分写回（只更新既有行）
-function writeDetailScores(detailId, p) {
+// modelId 决定写哪套模型列；legacy=true 时同时刷新旧版公共列（供搜索/概览/兼容用）
+function writeDetailScores(detailId, p, modelId = currentModelId(), legacy = false) {
+  const suffix = modelSuffix(modelId)
+  run(
+    `UPDATE match_details SET score_${suffix}=?, rank_${suffix}=?, detail_${suffix}=?, tags_${suffix}=?
+     WHERE detail_id=?`,
+    [
+      p.comprehensive_score ?? null,
+      p.match_rank ?? null,
+      JSON.stringify(p.score_detail || {}),
+      JSON.stringify(p.tags || []),
+      detailId
+    ]
+  )
+  if (!legacy) return
   run(
     `UPDATE match_details SET damage_ratio=?, tank_ratio=?, damage_conversion=?, tank_conversion=?,
      kda_factor=?, comprehensive_score=?, match_rank=?, score_detail=?,
@@ -1538,10 +1766,13 @@ function writeDetailScores(detailId, p) {
  * @param {Object|null} kMap 位置校准系数（null = 不校准）
  * @param {Object|null} weights 权重配置（默认取 settings）
  * @param {Boolean} collect 是否统计各位置均分
+ * @param {Object} opts { dual: 是否顺带重算另一套模型（默认 true） }
  */
-function recalcPass(kMap, weights, collect) {
+function recalcPass(kMap, weights, collect, opts = {}) {
+  const dual = opts.dual !== false
   const settings = getSettings()
   const cfg = weights || settings.weights || {}
+  const modelId = currentModelId()
   const matches = all('SELECT match_id, duration FROM matches')
   const agg = {}
   let touched = 0
@@ -1565,7 +1796,7 @@ function recalcPass(kMap, weights, collect) {
     computeMatchMetrics(players, cfg, { duration, calibK: kMap })
     details.forEach((d, i) => {
       const p = players[i]
-      writeDetailScores(d.detail_id, p)
+      writeDetailScores(d.detail_id, p, modelId, true)
       if (collect) {
         const pos = p.position || '未分路'
         if (p.comprehensive_score != null) {
@@ -1578,9 +1809,65 @@ function recalcPass(kMap, weights, collect) {
     })
     touched++
   }
+  if (dual) recalcModelColumns(modelId === 'optimized' ? 'default' : 'optimized')
   save()
   return { matches: touched, agg }
 }
+
+// 运行时快照：标定可能还没落库（标定过程中），重算另一套模型后必须原样恢复
+function runtimeSnapshot() {
+  return {
+    model: currentModelId(),
+    posK: POS_K,
+    posKeep: CURRENT_POS_KEEP,
+    winDelta: getWinMod().delta,
+    calib3: getCalibration(),
+    calib4: getV4Calibration()
+  }
+}
+
+function restoreRuntime(snap) {
+  if (!snap) return
+  setModel(snap.model)
+  setCalibration(snap.calib3 || null)
+  setV4Calibration(snap.calib4 || null)
+  POS_K = snap.posK
+  CURRENT_POS_KEEP = snap.posKeep
+  setWinMod(snap.winDelta)
+}
+
+/** 只重算某一套模型的列（不动旧版公共列、不动另一套模型） */
+function recalcModelColumns(modelId) {
+  const id = modelId === 'optimized' ? 'optimized' : 'default'
+  const snap = runtimeSnapshot()
+  const rt = activateModelRuntime(id)
+  const matches = all('SELECT match_id, duration FROM matches')
+  let touched = 0
+  for (const { match_id, duration } of matches) {
+    const details = all('SELECT * FROM match_details WHERE match_id = ?', [match_id])
+    if (!details.length) continue
+    const players = details.map((d) => ({
+      team: d.is_win ? 'blue' : 'red',
+      is_win: d.is_win,
+      position: d.position,
+      champion_name: d.champion_name,
+      damage: d.damage,
+      damage_taken: d.damage_taken,
+      gold: d.gold,
+      kills: d.kills,
+      deaths: d.deaths,
+      assists: d.assists,
+      participation: d.team_participation,
+      ward: d.ward_placed
+    }))
+    computeMatchMetrics(players, rt.weights || {}, { duration, calibK: POS_K })
+    details.forEach((d, i) => writeDetailScores(d.detail_id, players[i], id, false))
+    touched++
+  }
+  restoreRuntime(snap)
+  return touched
+}
+
 
 function recalcAll() {
   const r = recalcPass(POS_K, null, false)

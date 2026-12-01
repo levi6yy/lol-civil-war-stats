@@ -5,13 +5,18 @@
       <span class="page-desc">按任意指标排序，可按位置与赛季筛选，点击选手查看英雄池</span>
       <el-tag v-if="isOpt" size="small" type="warning" effect="plain">当前：优化模型 4.0 · 关键数据为 9 项指标</el-tag>
       <el-tag v-else size="small" effect="plain">当前：默认模型 3.0 · 关键数据为四维口径</el-tag>
+      <span style="flex: 1"></span>
+      <el-radio-group v-model="modelId" size="small" @change="changeModel">
+        <el-radio-button label="default">3.0 四维</el-radio-button>
+        <el-radio-button label="optimized">4.0 九项</el-radio-button>
+      </el-radio-group>
     </div>
 
     <div class="page-body">
       <div class="card">
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; align-items: center">
           <el-select v-model="metric" size="small" style="width: 176px" @change="load">
-            <el-option v-for="m in METRICS" :key="m.key" :label="m.label" :value="m.key" />
+            <el-option v-for="m in metricOptions" :key="m.key" :label="m.label" :value="m.key" />
           </el-select>
           <el-radio-group v-model="order" size="small" @change="load">
             <el-radio-button label="desc">从高到低</el-radio-button>
@@ -257,6 +262,13 @@
           </div>
         </div>
 
+        <div v-if="isOpt && (player.v4_metrics || []).length" class="drawer-v4">
+          <div v-for="m in player.v4_metrics" :key="m.key" class="dv-item">
+            <span class="muted">{{ m.label }}</span>
+            <b class="mono">{{ v4Value(m.key) }}</b>
+          </div>
+        </div>
+
         <el-table :data="player.champions" size="small" border>
           <el-table-column label="英雄" prop="champion_name" min-width="100" />
           <el-table-column label="场次" prop="games" width="60" align="center" />
@@ -283,7 +295,7 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, db, METRICS, POSITIONS, fmt, kNumber, metricDef, ui } from '../api'
+import { api, db, METRICS, POSITIONS, V4_METRICS, fmt, kNumber, metricDef, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
 import { playerTags } from '../playerTags'
 
@@ -304,9 +316,10 @@ const player = ref(null)
 
 const currentMetric = computed(() => metricDef(metric.value))
 const hasRankScore = computed(() => rows.value.some((r) => r.rank_score != null))
-// 当前评分模型：3.0 与 4.0 展示不同的关键数据列
+// 当前视图的评分模型：每个访客自己选，存在 localStorage，互不影响
 const modelId = ref('default')
 const isOpt = computed(() => modelId.value === 'optimized')
+const metricOptions = computed(() => (isOpt.value ? METRICS.concat(V4_METRICS) : METRICS))
 function diffText(v) {
   if (v == null || v === '' || Number.isNaN(Number(v))) return '—'
   const n = Number(v)
@@ -351,8 +364,17 @@ async function load() {
     order: order.value,
     position: position.value || undefined,
     season: season.value,
-    minGames: minGames.value
+    minGames: minGames.value,
+    model: modelId.value
   })
+}
+
+async function changeModel(v) {
+  setViewModel(v)
+  // 切到 3.0 时，4.0 专有的排序指标要退回综合评分
+  if (!metricOptions.value.some((m) => m.key === metric.value)) metric.value = 'avg_score'
+  await load()
+  if (drawer.value && focus.value) await showPlayer(focus.value)
 }
 
 async function showPlayer(row) {
@@ -360,8 +382,8 @@ async function showPlayer(row) {
   player.value = await db(
     'playerDetail',
     row.person_id
-      ? { personId: row.person_id, season: season.value }
-      : { playerId: row.player_id, season: season.value }
+      ? { personId: row.person_id, season: season.value, model: modelId.value }
+      : { playerId: row.player_id, season: season.value, model: modelId.value }
   )
   drawer.value = true
 }
@@ -430,6 +452,18 @@ async function exportRanking() {
   if (res?.ok) ElMessage.success('已导出：' + res.path)
 }
 
+// 4.0 抽屉里的九项小格
+const V4_UNIT = { damageRatio: '%', tankRatio: '%', participation: '%', deathShare: '%' }
+const V4_DIGITS = {
+  damageRatio: 1, damageConversion: 2, tankRatio: 1, participation: 1, kda: 2,
+  deathShare: 1, wardPerMin: 2, laneGoldDiff: 1, laneDamageDiff: 1
+}
+function v4Value(key) {
+  const m = (player.value?.v4_metrics || []).find((x) => x.key === key)
+  if (!m || m.value == null) return '—'
+  return fmt(m.value, V4_DIGITS[key] != null ? V4_DIGITS[key] : 1) + (V4_UNIT[key] || '')
+}
+
 onMounted(async () => {
   seasons.value = await db('listSeasons')
   // 最少场次默认值由管理员在数据管理页设置（settings.ranking_min_games），没设置过为 6
@@ -443,14 +477,32 @@ onMounted(async () => {
   } catch (e) {
     /* 读不到就用 6 */
   }
-  try {
-    const info = await db('scoringInfo')
-    modelId.value = (info && info.model && info.model.id) || 'default'
-  } catch (e) {
-    modelId.value = 'default'
-  }
+  // 访客自己选过的模型优先，没选过跟随管理员默认
+  modelId.value = await resolveViewModel()
   await load()
 })
 </script>
+
+<style scoped>
+.drawer-v4 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.dv-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 11.5px;
+}
+.dv-item b {
+  color: var(--gold-2);
+  font-size: 13px;
+}
+</style>
 
 
