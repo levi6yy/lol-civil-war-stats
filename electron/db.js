@@ -1,0 +1,1751 @@
+// SQLite 本地数据库（sql.js，纯 JS 无原生编译依赖）
+const fs = require('fs')
+const path = require('path')
+const initSqlJs = require('sql.js')
+const championData = require('./champions-data')
+const {
+  computeMatchMetrics,
+  round,
+  DEFAULT_TEMPLATES,
+  setChampionClassResolver,
+  gradeOf,
+  buildCalibration,
+  setCalibration,
+  setWinMod,
+  getWinMod,
+  setModel,
+  currentModel,
+  currentModelId,
+  listModels
+} = require('./metrics')
+const championClasses = require('./champion-classes')
+const { similarity } = require('./parser')
+
+// 评分 2.0 的「英雄定位修正」需要知道英雄是坦克还是刺客
+setChampionClassResolver(championClasses.classOf)
+// 评分体系版本：与 settings.scoring_version 比对，旧版本库启动时自动重算
+const SCORING_VERSION = 'v3j'
+// 位置校准目标分：五位置均分统一拉到这个值（取旧版全库均分 7.37 附近，整体观感不变）
+const CALIB_TARGET = 7.35
+// 位置标准化的目标标准差：取和旧版（v2b 全体 σ≈1.62）接近的值，避免把分数压成一团
+const CALIB_TARGET_SD = 1.6
+// 位置标准化强度：1 = 完全对齐，0 = 不调整
+const CALIB_STRENGTH = 1
+// 位置系数的允许区间：只压缩不放大小（k≤1），避免单场高分被放大冲上榜首
+const CALIB_K_MIN = 0.65
+const CALIB_K_MAX = 1.0
+// 阈值标定方法：affine（温和，保留文档档距）| quantile（激进，各档强制走分位）
+const CALIB_METHOD = 'affine'
+// 新阈值相对「文档线×0.85」的靠拢程度：1=完全用本库分布，越小越接近旧观感
+const CALIB_SHRINK = 0.45
+// 位置均分不强行拉平：保留旧版（2.x）位置差距的比例，只把 1.9 分的差距压到 0.6 分左右
+const POS_KEEP = 0.3
+const CALIB_POS_ANCHOR = { 上单: 7.67, 打野: 6.23, 中单: 7.81, ADC: 6.98, 辅助: 8.13 }
+// 胜负系数幅度（胜 +x、负 −x），1.4.2 起默认 8%
+const WIN_DELTA = 0.08
+// 运行时生效值（可被 settings.scoring_tuning 覆盖）
+let CURRENT_POS_KEEP = POS_KEEP
+
+function clampNum(v, lo, hi) {
+  const n = Number(v)
+  if (!isFinite(n)) return lo
+  return Math.min(Math.max(n, lo), hi)
+}
+
+let SQL = null
+let db = null
+let dbFile = null
+// 当前生效的位置校准系数（settings.pos_calib.k），单局重算也要用它
+let POS_K = null
+
+// 展示用名字：去掉「#尾号」，库里的 player_id / tag 仍保留用于区分与关联
+function displayOf(s) {
+  const t = String(s == null ? '' : s).replace(/\s*[#＃].*$/, '').trim()
+  return t
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS matches (
+  match_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  match_time TEXT,
+  duration INTEGER,
+  team_red_kills INTEGER,
+  team_blue_kills INTEGER,
+  screenshot_base_path TEXT,
+  screenshot_advanced_path TEXT,
+  season TEXT DEFAULT 'default',
+  create_time TEXT,
+  notes TEXT
+);
+CREATE TABLE IF NOT EXISTS players (
+  player_id TEXT PRIMARY KEY,
+  display_name TEXT,
+  tag TEXT,
+  create_time TEXT,
+  last_seen TEXT,
+  person_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS persons (
+  person_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  person_name TEXT UNIQUE NOT NULL,
+  note TEXT,
+  create_time TEXT
+);
+CREATE TABLE IF NOT EXISTS champions (
+  champion_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  champion_name TEXT UNIQUE,
+  alias TEXT
+);
+CREATE TABLE IF NOT EXISTS match_details (
+  detail_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  match_id INTEGER,
+  player_id TEXT,
+  champion_name TEXT,
+  position TEXT,
+  is_win INTEGER,
+  is_mvp INTEGER,
+  kills INTEGER,
+  deaths INTEGER,
+  assists INTEGER,
+  gold INTEGER,
+  damage INTEGER,
+  damage_taken INTEGER,
+  team_participation REAL,
+  ward_placed INTEGER,
+  score REAL,
+  damage_ratio REAL,
+  tank_ratio REAL,
+  damage_conversion REAL,
+  tank_conversion REAL,
+  kda_factor REAL,
+  comprehensive_score REAL,
+  match_rank INTEGER,
+  score_detail TEXT,
+  gold_ratio REAL,
+  damage_per_min REAL,
+  gold_per_min REAL,
+  damage_tank_ratio REAL,
+  economy_rate REAL,
+  kill_participation REAL,
+  death_cost REAL,
+  ward_per_min REAL,
+  vision_gold REAL,
+  assist_ratio REAL,
+  tags TEXT
+);
+CREATE TABLE IF NOT EXISTS seasons (
+  season_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT UNIQUE,
+  create_time TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_details_player ON match_details(player_id);
+CREATE INDEX IF NOT EXISTS idx_details_match ON match_details(match_id);
+CREATE INDEX IF NOT EXISTS idx_details_champion ON match_details(champion_name);
+CREATE INDEX IF NOT EXISTS idx_matches_time ON matches(match_time);
+`
+
+function ensureColumns() {
+  const info = all('PRAGMA table_info(match_details)').map((r) => r.name)
+  const add = [
+    ['gold_ratio', 'REAL'],
+    ['damage_per_min', 'REAL'],
+    ['gold_per_min', 'REAL'],
+    ['damage_tank_ratio', 'REAL'],
+    ['economy_rate', 'REAL'],
+    ['kill_participation', 'REAL'],
+    ['death_cost', 'REAL'],
+    ['ward_per_min', 'REAL'],
+    ['vision_gold', 'REAL'],
+    ['assist_ratio', 'REAL'],
+    ['tags', 'TEXT']
+  ]
+  let added = 0
+  for (const [name, type] of add) {
+    if (!info.includes(name)) {
+      run(`ALTER TABLE match_details ADD COLUMN ${name} ${type}`)
+      added++
+    }
+  }
+  const detailAdded = added
+  // 选手（人）与游戏账号的绑定列
+  const pinfo = all('PRAGMA table_info(players)').map((r) => r.name)
+  if (!pinfo.includes('person_id')) {
+    run('ALTER TABLE players ADD COLUMN person_id INTEGER')
+    added++
+  }
+  return { added, detailAdded }
+}
+
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v))
+}
+
+function nowStr() {  const d = new Date()
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+async function init(dataDir) {
+  if (db) return
+  SQL = await initSqlJs({
+    locateFile: (file) => path.join(path.dirname(require.resolve('sql.js')), file)
+  })
+  if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true })
+  dbFile = path.join(dataDir, 'civilwar.db')
+  if (fs.existsSync(dbFile)) {
+    const buf = fs.readFileSync(dbFile)
+    db = new SQL.Database(new Uint8Array(buf))
+  } else {
+    db = new SQL.Database()
+  }
+  db.run(SCHEMA)
+  const { detailAdded } = ensureColumns()
+  ensureDefaults()
+  save()
+  // 旧库升级：新增指标列后旧数据为空，启动时重算一次，避免图表/榜单出现空白
+  if (detailAdded > 0) {
+    try {
+      recalcAll()
+    } catch (e) {
+      console.error('升级后重算失败:', e.message)
+    }
+  }
+  // 评分体系升级（1.x 归一化 → 2.0 阈值 → 3.0 位置校准）：整库重算，只更新评分/明细列
+  try {
+    ensureScoringReady()
+  } catch (e) {
+    console.error('评分体系升级重算失败:', e.message)
+  }
+}
+
+/** 载入运行时参数：分位阈值表 + 位置标准化参数（每次评分前都要有） */
+function loadRuntime() {
+  const s = getSettings()
+  // 评分模型（默认 default；以后新增模型存在 settings.scoring_model）
+  setModel(s.scoring_model || 'default')
+  setCalibration(s.scoring_calib || null)
+  const pc = s.pos_calib && s.pos_calib.k ? s.pos_calib : null
+  POS_K = pc
+  // 评分调参（位置差保留比例、胜负系数幅度）
+  const tuning = s.scoring_tuning || {}
+  CURRENT_POS_KEEP = tuning.posKeep != null ? clampNum(tuning.posKeep, 0, 1) : POS_KEEP
+  setWinMod(tuning.winMod != null ? clampNum(tuning.winMod, 0, 0.3) : WIN_DELTA)
+  return { calib: s.scoring_calib || null, posK: POS_K, tuning }
+}
+
+/**
+ * 位置差保留比例 / 胜负系数是否与当前已标定结果不一致（一致才不用重算）
+ */
+function tuningStale(posRow) {
+  let pc = null
+  try {
+    pc = posRow ? JSON.parse(posRow.value) : null
+  } catch (_) {
+    return true
+  }
+  if (!pc) return true
+  if (pc.win_delta == null) return true
+  if ((pc.model || 'default') !== currentModelId()) return true
+  if (Math.abs(clampNum(pc.pos_keep, 0, 1) - CURRENT_POS_KEEP) > 1e-6) return true
+  if (Math.abs(clampNum(pc.win_delta, 0, 0.3) - getWinMod().delta) > 1e-6) return true
+  return false
+}
+
+/**
+ * 保证当前库是「权重 v3 + 分位标定 + 位置校准」状态：
+ * 权重版本或评分版本不对就整库重新标定
+ * @returns {Object} { recalibrated: boolean }
+ */
+function ensureScoringReady() {
+  loadRuntime()
+  const wRow = one("SELECT value FROM settings WHERE key='weights'")
+  let weightStale = true
+  if (wRow) {
+    try {
+      weightStale = JSON.parse(wRow.value).version !== 3
+    } catch (_) {
+      weightStale = true
+    }
+  }
+  if (weightStale) {
+    run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [
+      'weights',
+      JSON.stringify(DEFAULT_TEMPLATES)
+    ])
+    save()
+  }
+  const ver = one("SELECT value FROM settings WHERE key='scoring_version'")
+  const calibRow = one("SELECT value FROM settings WHERE key='scoring_calib'")
+  const posRow = one("SELECT value FROM settings WHERE key='pos_calib'")
+  const stale = !ver || ver.value !== SCORING_VERSION || weightStale || !calibRow || !posRow || tuningStale(posRow)
+  if (!stale) return { recalibrated: false }
+  recalibrate()
+  run("INSERT INTO settings (key, value) VALUES ('scoring_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [
+    SCORING_VERSION
+  ])
+  save()
+  return { recalibrated: true }
+}
+
+function save() {
+  if (!db || !dbFile) return
+  const data = Buffer.from(db.export())
+  const tmp = dbFile + '.tmp'
+  fs.writeFileSync(tmp, data)
+  fs.renameSync(tmp, dbFile)
+}
+
+function all(sql, params = []) {
+  const stmt = db.prepare(sql)
+  try {
+    stmt.bind(params)
+    const rows = []
+    while (stmt.step()) rows.push(stmt.getAsObject())
+    return rows
+  } finally {
+    stmt.free()
+  }
+}
+
+function one(sql, params = []) {
+  const rows = all(sql, params)
+  return rows[0] || null
+}
+
+function run(sql, params = []) {
+  db.run(sql, params)
+}
+
+function lastId() {
+  const r = db.exec('SELECT last_insert_rowid() AS id')
+  return r[0].values[0][0]
+}
+
+function ensureDefaults() {
+  const cnt = one('SELECT COUNT(*) AS c FROM champions')
+  if (!cnt || cnt.c === 0) {
+    for (const [name, alias] of championData) {
+      if (!name) continue
+      db.run('INSERT OR IGNORE INTO champions (champion_name, alias) VALUES (?, ?)', [name, alias || ''])
+    }
+  }
+  const season = one("SELECT COUNT(*) AS c FROM seasons")
+  if (!season || season.c === 0) {
+    db.run('INSERT OR IGNORE INTO seasons (name, create_time) VALUES (?, ?)', ['default', nowStr()])
+  }
+  const w = one("SELECT value FROM settings WHERE key='weights'")
+  if (!w) {
+    db.run('INSERT INTO settings (key, value) VALUES (?, ?)', ['weights', JSON.stringify(DEFAULT_TEMPLATES)])
+  }
+}
+
+// ---------------- 英雄字典 ----------------
+function listChampions() {
+  return all('SELECT champion_id, champion_name, alias FROM champions ORDER BY champion_name')
+}
+
+function addChampion({ name, alias } = {}) {
+  const n = String(name || '').trim()
+  if (!n) throw new Error('英雄名称不能为空')
+  const exist = one('SELECT * FROM champions WHERE champion_name = ?', [n])
+  if (exist) throw new Error('该英雄已存在')
+  run('INSERT INTO champions (champion_name, alias) VALUES (?, ?)', [n, alias || ''])
+  save()
+  return { ok: true }
+}
+
+function updateChampion({ id, name, alias } = {}) {
+  run('UPDATE champions SET champion_name = ?, alias = ? WHERE champion_id = ?', [name, alias || '', id])
+  // 同步历史明细里的英雄名，避免数据不一致
+  save()
+  return { ok: true }
+}
+
+function deleteChampion(id) {
+  run('DELETE FROM champions WHERE champion_id = ?', [id])
+  save()
+  return { ok: true }
+}
+
+// ---------------- 选手解析（模糊去重） ----------------
+function resolvePlayerId(name, tag, displayName) {
+  const clean = String(name || '').trim()
+  if (!clean) return { player_id: `未知#${Date.now()}`, matched: false }
+  const exact = one('SELECT * FROM players WHERE player_id = ?', [clean])
+  if (exact) return { player_id: exact.player_id, matched: true }
+  // 同尾号 + 名字相似 → 视为同一人（OCR 常见错字）
+  if (tag) {
+    const candidates = all('SELECT * FROM players WHERE tag = ?', [tag])
+    let best = null
+    for (const c of candidates) {
+      const s = similarity(c.player_id, clean)
+      if (!best || s > best.s) best = { c, s }
+    }
+    if (best && best.s >= 0.6) {
+      return { player_id: best.c.player_id, matched: true, fuzzy: true, score: best.s }
+    }
+  }
+  return { player_id: clean, matched: false }
+}
+
+// 写入进阶指标（列已存在，单独 UPDATE 以兼容旧库结构）
+function fillDetailMetrics(matchId, pid, p) {
+  run(
+    `UPDATE match_details SET gold_ratio=?, damage_per_min=?, gold_per_min=?, damage_tank_ratio=?, economy_rate=?,
+      kill_participation=?, death_cost=?, ward_per_min=?, vision_gold=?, assist_ratio=?, tags=?
+     WHERE match_id=? AND player_id=?`,
+    [
+      p.gold_ratio ?? null,
+      p.damage_per_min ?? null,
+      p.gold_per_min ?? null,
+      p.damage_tank_ratio ?? null,
+      p.economy_rate ?? null,
+      p.kill_participation ?? null,
+      p.death_cost ?? null,
+      p.ward_per_min ?? null,
+      p.vision_gold ?? null,
+      p.assist_ratio ?? null,
+      JSON.stringify(p.tags || []),
+      matchId,
+      pid
+    ]
+  )
+}
+// ---------------- 对局 ----------------
+function saveMatch(payload) {
+  const settings = getSettings()
+  const weights = settings.weights || {}
+  const players = payload.players || []
+  if (!players.length) throw new Error('没有选手数据')
+
+  // 重复对局检测
+  const dup = one(
+    'SELECT match_id FROM matches WHERE match_time = ? AND duration = ? AND team_red_kills = ? AND team_blue_kills = ?',
+    [payload.match_time, payload.duration, payload.team_red_kills, payload.team_blue_kills]
+  )
+  if (dup && !payload.force) {
+    return { duplicate: true, match_id: dup.match_id }
+  }
+
+  const computed = computeMatchMetrics(
+    players.map((p) => ({
+      ...p,
+      // 兼容两种字段命名：前端/OCR 用 team_participation，指标引擎用 participation
+      participation: p.participation != null ? p.participation : p.team_participation,
+      ward: p.ward != null ? p.ward : p.ward_placed
+    })),
+    weights,
+    { duration: payload.duration, calibK: POS_K }
+  )
+
+  db.run('BEGIN')
+  try {
+    run(
+      `INSERT INTO matches (match_time, duration, team_red_kills, team_blue_kills, screenshot_base_path,
+        screenshot_advanced_path, season, create_time, notes) VALUES (?,?,?,?,?,?,?,?,?)`,
+      [
+        payload.match_time || null,
+        payload.duration || null,
+        payload.team_red_kills || 0,
+        payload.team_blue_kills || 0,
+        payload.screenshot_base_path || null,
+        payload.screenshot_advanced_path || null,
+        payload.season || 'default',
+        nowStr(),
+        payload.notes || ''
+      ]
+    )
+    const matchId = lastId()
+
+    const playerMatches = []
+    for (const p of computed) {
+      const resolved = resolvePlayerId(p.player_id || p.name, p.tag, p.display_name)
+      const pid = resolved.player_id
+      if (resolved.fuzzy) playerMatches.push({ from: p.name || p.player_id, to: pid })
+      const now = nowStr()
+      const exist = one('SELECT * FROM players WHERE player_id = ?', [pid])
+      if (!exist) {
+        run('INSERT INTO players (player_id, display_name, tag, create_time, last_seen) VALUES (?,?,?,?,?)', [
+          pid,
+          p.display_name || p.name_text || pid,
+          p.tag || '',
+          now,
+          now
+        ])
+      } else {
+        const updates = { last_seen: now }
+        if (p.tag && !exist.tag) updates.tag = p.tag
+        if (p.display_name && (!exist.display_name || exist.display_name.length < p.display_name.length)) {
+          updates.display_name = p.display_name
+        }
+        const sets = Object.keys(updates)
+          .map((k) => `${k} = ?`)
+          .join(', ')
+        run(`UPDATE players SET ${sets} WHERE player_id = ?`, [...Object.values(updates), pid])
+      }
+
+      // 录入时填了选手名 → 自动建档并绑定该账号
+      if (p.person_name && String(p.person_name).trim()) {
+        const personId = ensurePersonByName(p.person_name)
+        if (personId) run('UPDATE players SET person_id = ? WHERE player_id = ?', [personId, pid])
+      }
+
+      run(
+        `INSERT INTO match_details (match_id, player_id, champion_name, position, is_win, is_mvp, kills, deaths,
+          assists, gold, damage, damage_taken, team_participation, ward_placed, score, damage_ratio, tank_ratio,
+          damage_conversion, tank_conversion, kda_factor, comprehensive_score, match_rank, score_detail)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          matchId,
+          pid,
+          p.champion_name || null,
+          p.position || null,
+          p.is_win ? 1 : 0,
+          p.is_mvp ? 1 : 0,
+          p.kills || 0,
+          p.deaths || 0,
+          p.assists || 0,
+          p.gold || 0,
+          p.damage || 0,
+          p.damage_taken != null ? p.damage_taken : null,
+          p.participation != null ? p.participation : null,
+          p.ward != null ? p.ward : null,
+          p.score != null ? p.score : null,
+          p.damage_ratio,
+          p.tank_ratio,
+          p.damage_conversion,
+          p.tank_conversion,
+          p.kda_factor,
+          p.comprehensive_score,
+          p.match_rank,
+          JSON.stringify(p.score_detail || {})
+        ]
+      )
+      fillDetailMetrics(matchId, pid, p)
+    }
+
+    db.run('COMMIT')
+    save()
+    return { ok: true, match_id: matchId, player_matches: playerMatches }
+  } catch (e) {
+    try {
+      db.run('ROLLBACK')
+    } catch (_) {
+      /* ignore */
+    }
+    throw e
+  }
+}
+
+function listMatches({ keyword, season, champion, player, position, limit = 200, offset = 0 } = {}) {
+  const where = []
+  const params = []
+  let join = ''
+  if (keyword) {
+    where.push(
+      `(m.match_time LIKE ? OR EXISTS (
+        SELECT 1 FROM match_details d2
+        LEFT JOIN players p2 ON p2.player_id = d2.player_id
+        LEFT JOIN persons pr2 ON pr2.person_id = p2.person_id
+        WHERE d2.match_id = m.match_id
+          AND (d2.player_id LIKE ? OR p2.display_name LIKE ? OR pr2.person_name LIKE ?)))`
+    )
+    params.push(`%${keyword}%`, `%${keyword}%`, `%${keyword}%`, `%${keyword}%`)
+  }
+  if (season && season !== 'all') {
+    where.push('m.season = ?')
+    params.push(season)
+  }
+  if (champion) {
+    join += ' JOIN match_details dc ON dc.match_id = m.match_id AND dc.champion_name = ?'
+    params.push(champion)
+  }
+  if (player) {
+    join += ' JOIN match_details dp ON dp.match_id = m.match_id AND dp.player_id = ?'
+    params.push(player)
+  }
+  if (position) {
+    join += ' JOIN match_details dpos ON dpos.match_id = m.match_id AND dpos.position = ?'
+    params.push(position)
+  }
+  const sql = `SELECT DISTINCT m.* FROM matches m ${join} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+               ORDER BY m.match_time DESC, m.match_id DESC LIMIT ? OFFSET ?`
+  const rows = all(sql, [...params, limit, offset])
+  const total = one(
+    `SELECT COUNT(DISTINCT m.match_id) AS c FROM matches m ${join} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`,
+    params
+  )
+  // 一次性带出所有对局的选手明细，避免逐条查询
+  if (rows.length) {
+    const ids = rows.map((r) => r.match_id)
+    const ph = ids.map(() => '?').join(',')
+    const details = all(
+      `SELECT d.match_id, d.detail_id, d.player_id, p.display_name, pr.person_name,
+        d.champion_name, d.position, d.is_win, d.is_mvp, d.comprehensive_score
+       FROM match_details d
+       LEFT JOIN players p ON p.player_id = d.player_id
+       LEFT JOIN persons pr ON pr.person_id = p.person_id
+       WHERE d.match_id IN (${ph})
+       ORDER BY d.is_win ASC, d.match_rank ASC`,
+      ids
+    ).map((d) => ({
+      ...d,
+      display_name: d.person_name || displayOf(d.display_name) || d.player_id,
+      name: d.person_name || displayOf(d.display_name) || d.player_id
+    }))
+    const grouped = {}
+    for (const d of details) {
+      if (!grouped[d.match_id]) grouped[d.match_id] = []
+      grouped[d.match_id].push(d)
+    }
+    rows.forEach((r) => {
+      r.details = grouped[r.match_id] || []
+    })
+  }
+  return { rows, total: total ? total.c : 0 }
+}
+
+function getMatch(matchId) {
+  const match = one('SELECT * FROM matches WHERE match_id = ?', [matchId])
+  if (!match) return null
+  const details = all(
+    `SELECT d.*, p.display_name, pr.person_name FROM match_details d
+     LEFT JOIN players p ON p.player_id = d.player_id
+     LEFT JOIN persons pr ON pr.person_id = p.person_id
+     WHERE d.match_id = ? ORDER BY d.is_win ASC, d.match_rank ASC`,
+    [matchId]
+  )
+  return {
+    match,
+    details: details.map((d) => ({
+      ...d,
+      display_name: d.person_name || displayOf(d.display_name || d.player_id),
+      name: d.person_name || displayOf(d.display_name || d.player_id)
+    }))
+  }
+}
+
+function deleteMatch(matchId) {
+  run('DELETE FROM match_details WHERE match_id = ?', [matchId])
+  run('DELETE FROM matches WHERE match_id = ?', [matchId])
+  save()
+  return { ok: true }
+}
+
+function updateMatch({ matchId, ...payload } = {}) {
+  const existing = one('SELECT * FROM matches WHERE match_id = ?', [matchId])
+  if (!existing) throw new Error('对局不存在')
+  const settings = getSettings()
+  const computed = computeMatchMetrics(
+    (payload.players || []).map((p) => ({ ...p })),
+    settings.weights || {},
+    { duration: payload.duration, calibK: POS_K }
+  )
+  db.run('BEGIN')
+  try {
+    run(
+      'UPDATE matches SET match_time=?, duration=?, team_red_kills=?, team_blue_kills=?, season=?, notes=? WHERE match_id=?',
+      [
+        payload.match_time,
+        payload.duration,
+        payload.team_red_kills,
+        payload.team_blue_kills,
+        payload.season || existing.season,
+        payload.notes || '',
+        matchId
+      ]
+    )
+    run('DELETE FROM match_details WHERE match_id = ?', [matchId])
+    for (const p of computed) {
+      const pid = p.player_id || p.name
+      run('INSERT OR IGNORE INTO players (player_id, display_name, tag, create_time, last_seen) VALUES (?,?,?,?,?)', [
+        pid,
+        p.display_name || p.name_text || pid,
+        p.tag || '',
+        nowStr(),
+        nowStr()
+      ])
+      if (p.person_name && String(p.person_name).trim()) {
+        const personId = ensurePersonByName(p.person_name)
+        if (personId) run('UPDATE players SET person_id = ? WHERE player_id = ?', [personId, pid])
+      }
+      run(
+        `INSERT INTO match_details (match_id, player_id, champion_name, position, is_win, is_mvp, kills, deaths,
+          assists, gold, damage, damage_taken, team_participation, ward_placed, score, damage_ratio, tank_ratio,
+          damage_conversion, tank_conversion, kda_factor, comprehensive_score, match_rank, score_detail)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          matchId,
+          pid,
+          p.champion_name || null,
+          p.position || null,
+          p.is_win ? 1 : 0,
+          p.is_mvp ? 1 : 0,
+          p.kills || 0,
+          p.deaths || 0,
+          p.assists || 0,
+          p.gold || 0,
+          p.damage || 0,
+          p.damage_taken != null ? p.damage_taken : null,
+          p.participation != null ? p.participation : null,
+          p.ward != null ? p.ward : null,
+          p.score != null ? p.score : null,
+          p.damage_ratio,
+          p.tank_ratio,
+          p.damage_conversion,
+          p.tank_conversion,
+          p.kda_factor,
+          p.comprehensive_score,
+          p.match_rank,
+          JSON.stringify(p.score_detail || {})
+        ]
+      )
+      fillDetailMetrics(matchId, pid, p)
+    }
+    db.run('COMMIT')
+    save()
+    return { ok: true }
+  } catch (e) {
+    try {
+      db.run('ROLLBACK')
+    } catch (_) {
+      /* ignore */
+    }
+    throw e
+  }
+}
+
+// ---------------- 单局编辑 ----------------
+// 只更新既有的 match_details 行（不增不删），选手绑定、账号、截图路径都不受影响
+function recalcOne(matchId) {
+  const m = one('SELECT match_id, duration FROM matches WHERE match_id = ?', [matchId])
+  if (!m) return 0
+  const details = all('SELECT * FROM match_details WHERE match_id = ?', [matchId])
+  if (!details.length) return 0
+  const settings = getSettings()
+  const players = details.map((d) => ({
+    team: d.is_win ? 'blue' : 'red',
+    is_win: d.is_win,
+    position: d.position,
+    champion_name: d.champion_name,
+    damage: d.damage,
+    damage_taken: d.damage_taken,
+    gold: d.gold,
+    kills: d.kills,
+    deaths: d.deaths,
+    assists: d.assists,
+    participation: d.team_participation,
+    ward: d.ward_placed
+  }))
+  computeMatchMetrics(players, settings.weights || {}, { duration: m.duration, calibK: POS_K })
+  details.forEach((d, i) => {
+    const p = players[i]
+    run(
+      `UPDATE match_details SET damage_ratio=?, tank_ratio=?, damage_conversion=?, tank_conversion=?,
+       kda_factor=?, comprehensive_score=?, match_rank=?, score_detail=?,
+       gold_ratio=?, damage_per_min=?, gold_per_min=?, damage_tank_ratio=?, economy_rate=?,
+       kill_participation=?, death_cost=?, ward_per_min=?, vision_gold=?, assist_ratio=?, tags=?
+       WHERE detail_id=?`,
+      [
+        p.damage_ratio,
+        p.tank_ratio,
+        p.damage_conversion,
+        p.tank_conversion,
+        p.kda_factor,
+        p.comprehensive_score,
+        p.match_rank,
+        JSON.stringify(p.score_detail || {}),
+        p.gold_ratio ?? null,
+        p.damage_per_min ?? null,
+        p.gold_per_min ?? null,
+        p.damage_tank_ratio ?? null,
+        p.economy_rate ?? null,
+        p.kill_participation ?? null,
+        p.death_cost ?? null,
+        p.ward_per_min ?? null,
+        p.vision_gold ?? null,
+        p.assist_ratio ?? null,
+        JSON.stringify(p.tags || []),
+        d.detail_id
+      ]
+    )
+  })
+  return details.length
+}
+
+function saveMatchEdit({ matchId, match = {}, details = [] } = {}) {
+  const existing = one('SELECT * FROM matches WHERE match_id = ?', [matchId])
+  if (!existing) throw new Error('对局不存在')
+  const numOrNull = (v) => (v === '' || v == null || Number.isNaN(Number(v)) ? null : Number(v))
+
+  db.run('BEGIN')
+  try {
+    run('UPDATE matches SET match_time=?, duration=?, season=?, notes=? WHERE match_id=?', [
+      match.match_time === undefined ? existing.match_time : match.match_time || null,
+      match.duration === undefined ? existing.duration : numOrNull(match.duration),
+      match.season || existing.season,
+      match.notes === undefined ? existing.notes : match.notes || '',
+      matchId
+    ])
+
+    const allowed = new Set(
+      all('SELECT detail_id FROM match_details WHERE match_id = ?', [matchId]).map((r) => Number(r.detail_id))
+    )
+    for (const d of details) {
+      const id = Number(d.detail_id)
+      if (!allowed.has(id)) continue
+      run(
+        `UPDATE match_details SET champion_name=?, position=?, is_win=?, is_mvp=?, kills=?, deaths=?,
+           assists=?, gold=?, damage=?, damage_taken=?, team_participation=?, ward_placed=?
+         WHERE detail_id=?`,
+        [
+          d.champion_name || null,
+          d.position || null,
+          d.is_win ? 1 : 0,
+          d.is_mvp ? 1 : 0,
+          Number(d.kills) || 0,
+          Number(d.deaths) || 0,
+          Number(d.assists) || 0,
+          Number(d.gold) || 0,
+          Number(d.damage) || 0,
+          numOrNull(d.damage_taken),
+          numOrNull(d.team_participation),
+          numOrNull(d.ward_placed),
+          id
+        ]
+      )
+    }
+
+    // 顶部比分按本局各阵营击杀合计同步，避免与明细不一致
+    const sums = one(
+      `SELECT SUM(CASE WHEN is_win = 0 THEN kills ELSE 0 END) AS red,
+              SUM(CASE WHEN is_win = 1 THEN kills ELSE 0 END) AS blue
+       FROM match_details WHERE match_id = ?`,
+      [matchId]
+    )
+    run('UPDATE matches SET team_red_kills=?, team_blue_kills=? WHERE match_id=?', [
+      sums?.red || 0,
+      sums?.blue || 0,
+      matchId
+    ])
+
+    recalcOne(matchId)
+    db.run('COMMIT')
+    save()
+  } catch (e) {
+    try {
+      db.run('ROLLBACK')
+    } catch (_) {
+      /* ignore */
+    }
+    throw e
+  }
+  return { ok: true, data: getMatch(matchId) }
+}
+
+// ---------------- 统计 ----------------
+const METRIC_COLUMNS = {
+  games: 'games',
+  wins: 'wins',
+  win_rate: 'g.win_rate',
+  avg_kills: 'g.avg_kills',
+  avg_deaths: 'g.avg_deaths',
+  avg_assists: 'g.avg_assists',
+  avg_kda: 'g.avg_kda',
+  avg_damage: 'g.avg_damage',
+  avg_tank: 'g.avg_tank',
+  avg_participation: 'g.avg_participation',
+  avg_score: 'g.avg_score',
+  mvp_count: 'g.mvp_count',
+  avg_damage_ratio: 'g.avg_damage_ratio',
+  avg_tank_ratio: 'g.avg_tank_ratio',
+  avg_damage_conversion: 'g.avg_damage_conversion',
+  avg_tank_conversion: 'g.avg_tank_conversion',
+  avg_gold: 'g.avg_gold',
+  avg_ward: 'g.avg_ward',
+  avg_economy: 'g.avg_economy',
+  avg_damage_per_min: 'g.avg_damage_per_min',
+  avg_ward_per_min: 'g.avg_ward_per_min'
+}
+
+function buildGroupQuery({ season, position, champion, player, person, minGames = 1 }) {
+  const where = []
+  const params = []
+  if (season && season !== 'all') {
+    where.push('m.season = ?')
+    params.push(season)
+  }
+  if (position && position !== 'all') {
+    where.push('d.position = ?')
+    params.push(position)
+  }
+  if (champion && champion !== 'all') {
+    where.push('d.champion_name = ?')
+    params.push(champion)
+  }
+  if (player) {
+    where.push('d.player_id = ?')
+    params.push(player)
+  }
+  if (person) {
+    where.push('p.person_id = ?')
+    params.push(person)
+  }
+  const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : ''
+  const whereParams = params.slice()
+  const having = minGames > 1 ? 'HAVING games >= ?' : ''
+  if (minGames > 1) params.push(minGames)
+  // 分组键：已绑定选手按人聚合，未绑定账号各自成组
+  const sql = `
+    SELECT
+      CASE WHEN p.person_id IS NULL THEN 'A:' || d.player_id ELSE 'P:' || p.person_id END AS group_key,
+      MAX(p.person_id) AS person_id,
+      CASE WHEN MAX(p.person_id) IS NULL THEN MAX(d.player_id) ELSE NULL END AS account_id,
+      MAX(pr.person_name) AS person_name,
+      MAX(p.display_name) AS display_name,
+      MAX(d.player_id) AS player_id,
+      COUNT(*) AS games,
+      SUM(d.is_win) AS wins,
+      ROUND(SUM(d.is_win) * 100.0 / COUNT(*), 1) AS win_rate,
+      ROUND(AVG(d.kills), 2) AS avg_kills,
+      ROUND(AVG(d.deaths), 2) AS avg_deaths,
+      ROUND(AVG(d.assists), 2) AS avg_assists,
+      ROUND(AVG(d.kda_factor), 2) AS avg_kda,
+      ROUND(AVG(d.damage), 0) AS avg_damage,
+      ROUND(AVG(d.damage_taken), 0) AS avg_tank,
+      ROUND(AVG(d.team_participation), 1) AS avg_participation,
+      ROUND(AVG(d.comprehensive_score), 1) AS avg_score,
+      SUM(d.is_mvp) AS mvp_count,
+      ROUND(AVG(d.damage_ratio), 1) AS avg_damage_ratio,
+      ROUND(AVG(d.tank_ratio), 1) AS avg_tank_ratio,
+      ROUND(AVG(d.damage_conversion), 1) AS avg_damage_conversion,
+      ROUND(AVG(d.tank_conversion), 1) AS avg_tank_conversion,
+      ROUND(AVG(d.gold), 0) AS avg_gold,
+      ROUND(AVG(d.ward_placed), 1) AS avg_ward,
+      ROUND(AVG(d.economy_rate), 2) AS avg_economy,
+      ROUND(AVG(d.damage_per_min), 0) AS avg_damage_per_min,
+      ROUND(AVG(d.ward_per_min), 2) AS avg_ward_per_min
+    FROM match_details d
+    JOIN matches m ON m.match_id = d.match_id
+    LEFT JOIN players p ON p.player_id = d.player_id
+    LEFT JOIN persons pr ON pr.person_id = p.person_id
+    ${whereSql}
+    GROUP BY group_key
+    ${having}
+  `
+  return { sql, params, whereSql, whereParams }
+}
+
+// 分组键：已绑定选手按人聚合，未绑定账号各自成组（与 buildGroupQuery 保持一致）
+const GROUP_KEY_SQL = `CASE WHEN p.person_id IS NULL THEN 'A:' || d.player_id ELSE 'P:' || p.person_id END`
+
+/**
+ * 一次性补齐「选手 → 常用英雄」，按场次降序取前 N 个，并带该英雄的个人胜率
+ * 只多查一次全表分组，不改变原有聚合口径
+ */
+function attachChampions(rows, whereSql, whereParams, topN = 3) {
+  if (!rows.length) return rows
+  const list = all(
+    `SELECT ${GROUP_KEY_SQL} AS group_key,
+            d.champion_name AS champion,
+            COUNT(*) AS games,
+            SUM(d.is_win) AS wins
+     FROM match_details d
+     JOIN matches m ON m.match_id = d.match_id
+     LEFT JOIN players p ON p.player_id = d.player_id
+     ${whereSql}
+     GROUP BY group_key, d.champion_name
+     ORDER BY group_key, games DESC, wins DESC, d.champion_name`,
+    whereParams || []
+  )
+  const map = {}
+  for (const it of list) {
+    const cur = (map[it.group_key] = map[it.group_key] || [])
+    cur.push({
+      champion: it.champion,
+      games: it.games,
+      wins: it.wins,
+      win_rate: it.games ? Math.round((it.wins * 100) / it.games) : 0
+    })
+  }
+  rows.forEach((r) => {
+    const pool = map[r.group_key] || []
+    // 「常用」= 至少玩过 2 场；全都只玩 1 场的人（比如辅助轮换英雄）单独标记为英雄分散
+    const steady = pool.filter((c) => c.games >= 2)
+    r.champ_count = pool.length
+    r.champions_sparse = pool.length > 0 && steady.length === 0
+    r.champions = (steady.length ? steady : pool).slice(0, topN)
+  })
+  return rows
+}
+
+// 一次性补齐「选手 → 常用位置」，按场次降序取前 N 个位置
+function attachPositions(rows, whereSql, whereParams, topN = 3) {
+  if (!rows.length) return rows
+  const list = all(
+    `SELECT ${GROUP_KEY_SQL} AS group_key,
+            COALESCE(NULLIF(TRIM(d.position), ''), '未分路') AS position,
+            COUNT(*) AS games
+     FROM match_details d
+     JOIN matches m ON m.match_id = d.match_id
+     LEFT JOIN players p ON p.player_id = d.player_id
+     ${whereSql}
+     GROUP BY group_key, position
+     ORDER BY group_key, games DESC, position`,
+    whereParams || []
+  )
+  const map = {}
+  for (const it of list) {
+    const cur = (map[it.group_key] = map[it.group_key] || [])
+    cur.push({ position: it.position, games: it.games })
+  }
+  rows.forEach((r) => {
+    const pool = map[r.group_key] || []
+    const total = pool.reduce((s, x) => s + x.games, 0)
+    r.positions = pool.slice(0, topN)
+    r.pos_count = pool.length
+    r.main_position = pool.length ? pool[0].position : null
+    r.main_position_games = pool.length ? pool[0].games : 0
+    r.main_position_share = total ? Math.round((pool[0].games * 100) / total) : 0
+  })
+  return rows
+}
+
+// 一次性补齐「选手 → 账号列表」，避免在聚合 SQL 里写相关子查询
+function attachAccounts(rows) {
+  const ids = [...new Set(rows.map((r) => r.person_id).filter((x) => x != null))]
+  if (!ids.length) {
+    rows.forEach((r) => {
+      r.accounts = r.player_id ? [r.player_id] : []
+    })
+    return rows
+  }
+  const map = {}
+  const list = all(
+    `SELECT player_id, display_name, person_id FROM players WHERE person_id IN (${ids.map(() => '?').join(',')}) ORDER BY player_id`,
+    ids
+  )
+  for (const it of list) {
+    map[it.person_id] = map[it.person_id] || []
+    map[it.person_id].push(displayOf(it.display_name) || it.player_id)
+  }
+  rows.forEach((r) => {
+    r.accounts = r.person_id != null ? map[r.person_id] || [] : r.player_id ? [displayOf(r.display_name) || r.player_id] : []
+  })
+  return rows
+}
+
+function ranking({ metric = 'avg_score', order = 'desc', ...filters } = {}) {
+  const col = METRIC_COLUMNS[metric] || 'avg_score'
+  const { sql, params, whereSql, whereParams } = buildGroupQuery(filters)
+  const dir = String(order).toLowerCase() === 'asc' ? 'ASC' : 'DESC'
+  const rows = all(`SELECT * FROM (${sql}) g ORDER BY ${col} ${dir} NULLS LAST, games DESC`, params)
+  attachAccounts(rows)
+  attachChampions(rows, whereSql, whereParams)
+  attachPositions(rows, whereSql, whereParams)
+  return rows.map((r) => ({
+    ...r,
+    name: r.person_name || displayOf(r.display_name) || r.account_id || r.player_id
+  }))
+}
+
+function playerDetail({ personId, playerId, season = 'all' } = {}) {
+  if (!personId && !playerId) throw new Error('缺少选手或账号信息')
+  const filters = { season }
+  if (personId) filters.person = personId
+  else filters.player = playerId
+
+  const { sql, params } = buildGroupQuery(filters)
+  const summary = one(`SELECT * FROM (${sql}) g`, params)
+  if (summary) {
+    attachAccounts([summary])
+    summary.name = summary.person_name || displayOf(summary.display_name) || summary.account_id || summary.player_id
+  }
+
+  // 账号范围：按选手聚合时覆盖其名下所有账号，否则只看单个账号
+  const scopeSql = personId ? 'p.person_id = ?' : 'd.player_id = ?'
+  const scopeVal = personId || playerId
+  const scopeParams = (extra) => (extra ? [scopeVal, extra] : [scopeVal])
+  const baseFrom = `FROM match_details d
+    JOIN matches m ON m.match_id = d.match_id
+    LEFT JOIN players p ON p.player_id = d.player_id`
+  const seasonCond = season && season !== 'all' ? 'AND m.season = ?' : ''
+
+  const champSql = `
+    SELECT d.champion_name,
+      COUNT(*) games,
+      SUM(d.is_win) wins,
+      ROUND(SUM(d.is_win) * 100.0 / COUNT(*), 1) win_rate,
+      ROUND(AVG(d.kda_factor), 2) avg_kda,
+      ROUND(AVG(d.kills), 1) avg_kills,
+      ROUND(AVG(d.deaths), 1) avg_deaths,
+      ROUND(AVG(d.assists), 1) avg_assists,
+      ROUND(AVG(d.damage), 0) avg_damage,
+      ROUND(AVG(d.comprehensive_score), 1) avg_score,
+      ROUND(AVG(d.damage_ratio), 1) avg_damage_ratio
+    ${baseFrom}
+    WHERE ${scopeSql} ${seasonCond}
+    GROUP BY d.champion_name
+    ORDER BY games DESC, win_rate DESC
+  `
+  const positionSql = `
+    SELECT COALESCE(d.position, '未分配') AS position,
+      COUNT(*) games,
+      SUM(d.is_win) wins,
+      ROUND(SUM(d.is_win) * 100.0 / COUNT(*), 1) win_rate,
+      ROUND(AVG(d.comprehensive_score), 1) avg_score
+    ${baseFrom}
+    WHERE ${scopeSql} ${seasonCond}
+    GROUP BY d.position ORDER BY games DESC
+  `
+  const historySql = `
+    SELECT d.*, m.match_time, m.duration, m.team_red_kills, m.team_blue_kills, m.season,
+      (SELECT GROUP_CONCAT(dd.champion_name, ' / ') FROM match_details dd WHERE dd.match_id = m.match_id AND dd.is_win = d.is_win) AS ally_champions
+    ${baseFrom}
+    WHERE ${scopeSql} ${seasonCond}
+    ORDER BY m.match_time DESC, m.match_id DESC LIMIT 200
+  `
+  // 名下账号明细
+  const accounts = personId
+    ? all(
+        `SELECT p.player_id, p.display_name, p.tag,
+           COUNT(d.detail_id) games, SUM(d.is_win) wins,
+           ROUND(SUM(d.is_win) * 100.0 / NULLIF(COUNT(d.detail_id), 0), 1) win_rate,
+           ROUND(AVG(d.comprehensive_score), 1) avg_score
+         FROM players p LEFT JOIN match_details d ON d.player_id = p.player_id
+         WHERE p.person_id = ?
+         GROUP BY p.player_id ORDER BY games DESC`,
+        [personId]
+      ).map((a) => ({ ...a, display_name: displayOf(a.display_name) || a.player_id }))
+    : []
+
+  return {
+    player: (() => {
+      if (personId) {
+        const per = one('SELECT * FROM persons WHERE person_id = ?', [personId])
+        return per
+          ? { person_id: per.person_id, person_name: per.person_name, display_name: per.person_name, note: per.note }
+          : null
+      }
+      const p = one('SELECT * FROM players WHERE player_id = ?', [playerId])
+      return p ? { ...p, display_name: displayOf(p.display_name) || p.player_id } : p
+    })(),
+    accounts,
+    summary,
+    champions: all(champSql, scopeParams(season && season !== 'all' ? season : null)),
+    positions: all(positionSql, scopeParams(season && season !== 'all' ? season : null)),
+    history: all(historySql, scopeParams(season && season !== 'all' ? season : null))
+  }
+}
+
+function overview() {
+  const m = one('SELECT COUNT(*) c, MIN(match_time) first, MAX(match_time) last FROM matches')
+  const p = one('SELECT COUNT(*) c FROM players')
+  const d = one('SELECT COUNT(*) c FROM match_details')
+  const mvps = one('SELECT player_id, COUNT(*) c FROM match_details WHERE is_mvp = 1 GROUP BY player_id ORDER BY c DESC LIMIT 5')
+  const topMvp = all('SELECT player_id, COUNT(*) c FROM match_details WHERE is_mvp = 1 GROUP BY player_id ORDER BY c DESC LIMIT 5')
+  const champions = one('SELECT COUNT(DISTINCT champion_name) c FROM match_details WHERE champion_name IS NOT NULL')
+  return { matches: m, players: p, details: d, topMvp, champions, latestMvp: mvps }
+}
+
+function listPlayers() {
+  const rows = all(
+    `SELECT
+       CASE WHEN p.person_id IS NULL THEN 'A:' || p.player_id ELSE 'P:' || p.person_id END AS group_key,
+       MAX(p.person_id) AS person_id,
+       MAX(pr.person_name) AS person_name,
+       MAX(p.display_name) AS display_name,
+       MAX(p.player_id) AS player_id,
+       COUNT(d.detail_id) games,
+       SUM(d.is_win) wins
+     FROM players p
+     LEFT JOIN persons pr ON pr.person_id = p.person_id
+     LEFT JOIN match_details d ON d.player_id = p.player_id
+     GROUP BY group_key ORDER BY games DESC`
+  )
+  attachAccounts(rows)
+  return rows.map((p) => ({
+    ...p,
+    name: p.person_name || displayOf(p.display_name) || p.player_id,
+    display_name: p.person_name || displayOf(p.display_name) || p.player_id
+  }))
+}
+
+// ---------------- 选手（人）与账号绑定 ----------------
+function listAccounts() {
+  return all(
+    `SELECT p.player_id, p.display_name, p.tag, p.person_id, pr.person_name,
+       COUNT(d.detail_id) games, SUM(d.is_win) wins,
+       ROUND(SUM(d.is_win) * 100.0 / NULLIF(COUNT(d.detail_id), 0), 1) win_rate,
+       ROUND(AVG(d.comprehensive_score), 1) avg_score
+     FROM players p
+     LEFT JOIN persons pr ON pr.person_id = p.person_id
+     LEFT JOIN match_details d ON d.player_id = p.player_id
+     GROUP BY p.player_id
+     ORDER BY p.person_id IS NULL DESC, games DESC`
+  ).map((a) => ({ ...a, display_name: displayOf(a.display_name) || a.player_id }))
+}
+
+function listPersons() {
+  const rows = all('SELECT * FROM persons ORDER BY person_id')
+  for (const r of rows) {
+    r.accounts = all('SELECT player_id, display_name FROM players WHERE person_id = ? ORDER BY player_id', [
+      r.person_id
+    ]).map((a) => ({ ...a, display_name: displayOf(a.display_name) || a.player_id }))
+    r.account_count = r.accounts.length
+    const st = one(
+      `SELECT COUNT(d.detail_id) games, SUM(d.is_win) wins, ROUND(AVG(d.comprehensive_score), 1) avg_score
+       FROM match_details d JOIN players p ON p.player_id = d.player_id WHERE p.person_id = ?`,
+      [r.person_id]
+    )
+    r.games = st?.games || 0
+    r.wins = st?.wins || 0
+    r.avg_score = st?.avg_score ?? null
+    r.win_rate = r.games ? Math.round(((r.wins || 0) * 1000) / r.games) / 10 : null
+  }
+  return rows
+}
+
+function createPerson({ name, note } = {}) {
+  const n = String(name || '').trim()
+  if (!n) throw new Error('选手名称不能为空')
+  const exist = one('SELECT * FROM persons WHERE person_name = ?', [n])
+  if (exist) return { ok: true, person: exist, existed: true }
+  run('INSERT INTO persons (person_name, note, create_time) VALUES (?,?,?)', [n, note || '', nowStr()])
+  save()
+  return { ok: true, person: one('SELECT * FROM persons WHERE person_id = ?', [lastId()]) }
+}
+
+function renamePerson({ personId, name } = {}) {
+  const n = String(name || '').trim()
+  if (!personId) throw new Error('缺少选手')
+  if (!n) throw new Error('选手名称不能为空')
+  const dup = one('SELECT * FROM persons WHERE person_name = ? AND person_id <> ?', [n, personId])
+  if (dup) throw new Error('该选手名称已被使用')
+  run('UPDATE persons SET person_name = ? WHERE person_id = ?', [n, personId])
+  save()
+  return { ok: true }
+}
+
+function deletePerson({ personId } = {}) {
+  if (!personId) throw new Error('缺少选手')
+  run('UPDATE players SET person_id = NULL WHERE person_id = ?', [personId])
+  run('DELETE FROM persons WHERE person_id = ?', [personId])
+  save()
+  return { ok: true }
+}
+
+function bindAccounts({ personId, playerIds, personName } = {}) {
+  let pid = personId
+  if (!pid && personName) {
+    const r = createPerson({ name: personName })
+    pid = r.person.person_id
+  }
+  if (!pid) throw new Error('缺少选手')
+  const person = one('SELECT * FROM persons WHERE person_id = ?', [pid])
+  if (!person) throw new Error('选手不存在')
+  const ids = (playerIds || []).filter(Boolean)
+  if (!ids.length) return { ok: true, bound: 0 }
+  run(`UPDATE players SET person_id = ? WHERE player_id IN (${ids.map(() => '?').join(',')})`, [pid, ...ids])
+  save()
+  return { ok: true, bound: ids.length, person }
+}
+
+function unbindAccounts({ playerIds } = {}) {
+  const ids = (playerIds || []).filter(Boolean)
+  if (!ids.length) return { ok: true, unbound: 0 }
+  run(`UPDATE players SET person_id = NULL WHERE player_id IN (${ids.map(() => '?').join(',')})`, ids)
+  save()
+  return { ok: true, unbound: ids.length }
+}
+
+// 录入时按名字自动建选手并绑定（同名视为同一人）
+function ensurePersonByName(name) {
+  const n = String(name || '').trim()
+  if (!n) return null
+  let per = one('SELECT * FROM persons WHERE person_name = ?', [n])
+  if (!per) {
+    run('INSERT INTO persons (person_name, note, create_time) VALUES (?,?,?)', [n, '', nowStr()])
+    per = one('SELECT * FROM persons WHERE person_name = ?', [n])
+  }
+  return per ? per.person_id : null
+}
+
+// 选手常用英雄（用于录入页智能推荐）
+function championSuggestions() {
+  const rows = all(
+    `SELECT d.player_id, d.champion_name, COUNT(*) c
+     FROM match_details d
+     WHERE d.champion_name IS NOT NULL AND d.champion_name <> ''
+     GROUP BY d.player_id, d.champion_name
+     ORDER BY d.player_id, c DESC`
+  )
+  const map = {}
+  for (const r of rows) {
+    if (!map[r.player_id]) map[r.player_id] = []
+    map[r.player_id].push({ champion_name: r.champion_name, games: r.c })
+  }
+  return map
+}
+
+function listSeasons() {
+  return all('SELECT * FROM seasons ORDER BY season_id')
+}
+
+function addSeason(name) {
+  const n = String(name || '').trim()
+  if (!n) throw new Error('赛季名称不能为空')
+  run('INSERT OR IGNORE INTO seasons (name, create_time) VALUES (?, ?)', [n, nowStr()])
+  save()
+  return { ok: true }
+}
+
+function deleteSeason(name) {
+  const n = String(name || '').trim()
+  if (!n) throw new Error('赛季名称不能为空')
+  const used = one('SELECT COUNT(*) c FROM matches WHERE season = ?', [n])
+  const moved = used ? used.c : 0
+  // 删掉的赛季里还有对局：挪到一个仍然存在的赛季；一个都不剩就自动建「未分季」兜底
+  let target = n
+  if (moved > 0) {
+    const rest = all('SELECT name FROM seasons WHERE name <> ? ORDER BY season_id', [n])
+    target = rest.length ? rest[0].name : '未分季'
+    if (!rest.length) run('INSERT OR IGNORE INTO seasons (name, create_time) VALUES (?, ?)', [target, nowStr()])
+    run('UPDATE matches SET season = ? WHERE season = ?', [target, n])
+  }
+  run('DELETE FROM seasons WHERE name = ?', [n])
+  save()
+  return { ok: true, moved, target }
+}
+
+function getSettings() {
+  const rows = all('SELECT * FROM settings')
+  const out = {}
+  for (const r of rows) {
+    try {
+      out[r.key] = JSON.parse(r.value)
+    } catch (_) {
+      out[r.key] = r.value
+    }
+  }
+  return out
+}
+
+function saveSettings(patch) {
+  for (const [k, v] of Object.entries(patch || {})) {
+    const val = typeof v === 'string' ? v : JSON.stringify(v)
+    run('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', [k, val])
+  }
+  save()
+  return getSettings()
+}
+
+// 录入页预览进阶指标（不落库）
+// 全量对局明细（导出用）
+function exportDetails({ season = 'all' } = {}) {
+  const cond = season && season !== 'all' ? 'WHERE m.season = ?' : ''
+  const params = season && season !== 'all' ? [season] : []
+  return all(
+    `SELECT m.match_id, m.match_time, m.duration, m.season, m.team_red_kills, m.team_blue_kills,
+            COALESCE(pr.person_name, '') AS person_name,
+            d.player_id, d.champion_name, d.position, d.is_win, d.is_mvp, d.kills, d.deaths, d.assists,
+            d.gold, d.damage, d.damage_taken, d.team_participation, d.ward_placed, d.score,
+            d.damage_ratio, d.tank_ratio, d.damage_conversion, d.tank_conversion, d.kda_factor,
+            d.gold_ratio, d.economy_rate, d.damage_per_min, d.gold_per_min, d.damage_tank_ratio,
+            d.ward_per_min, d.vision_gold, d.kill_participation, d.death_cost, d.assist_ratio, d.tags,
+            d.comprehensive_score, d.match_rank
+     FROM match_details d
+     JOIN matches m ON m.match_id = d.match_id
+     LEFT JOIN players p ON p.player_id = d.player_id
+     LEFT JOIN persons pr ON pr.person_id = p.person_id
+     ${cond}
+     ORDER BY m.match_time DESC, m.match_id DESC, d.is_win ASC, d.match_rank ASC`,
+    params
+  )
+}
+
+function previewMetrics({ players, duration } = {}) {
+  const settings = getSettings()
+  return computeMatchMetrics((players || []).map((p) => ({ ...p })), settings.weights || {}, {
+    duration,
+    calibK: POS_K
+  })
+}
+
+// 把一条明细算出来的派生指标/评分写回（只更新既有行）
+function writeDetailScores(detailId, p) {
+  run(
+    `UPDATE match_details SET damage_ratio=?, tank_ratio=?, damage_conversion=?, tank_conversion=?,
+     kda_factor=?, comprehensive_score=?, match_rank=?, score_detail=?,
+     gold_ratio=?, damage_per_min=?, gold_per_min=?, damage_tank_ratio=?, economy_rate=?,
+     kill_participation=?, death_cost=?, ward_per_min=?, vision_gold=?, assist_ratio=?, tags=?
+     WHERE detail_id=?`,
+    [
+      p.damage_ratio,
+      p.tank_ratio,
+      p.damage_conversion,
+      p.tank_conversion,
+      p.kda_factor,
+      p.comprehensive_score,
+      p.match_rank,
+      JSON.stringify(p.score_detail || {}),
+      p.gold_ratio ?? null,
+      p.damage_per_min ?? null,
+      p.gold_per_min ?? null,
+      p.damage_tank_ratio ?? null,
+      p.economy_rate ?? null,
+      p.kill_participation ?? null,
+      p.death_cost ?? null,
+      p.ward_per_min ?? null,
+      p.vision_gold ?? null,
+      p.assist_ratio ?? null,
+      JSON.stringify(p.tags || []),
+      detailId
+    ]
+  )
+}
+
+/**
+ * 全库重算一遍
+ * @param {Object|null} kMap 位置校准系数（null = 不校准）
+ * @param {Object|null} weights 权重配置（默认取 settings）
+ * @param {Boolean} collect 是否统计各位置均分
+ */
+function recalcPass(kMap, weights, collect) {
+  const settings = getSettings()
+  const cfg = weights || settings.weights || {}
+  const matches = all('SELECT match_id, duration FROM matches')
+  const agg = {}
+  let touched = 0
+  for (const { match_id, duration } of matches) {
+    const details = all('SELECT * FROM match_details WHERE match_id = ?', [match_id])
+    if (!details.length) continue
+    const players = details.map((d) => ({
+      team: d.is_win ? 'blue' : 'red',
+      is_win: d.is_win,
+      position: d.position,
+      champion_name: d.champion_name,
+      damage: d.damage,
+      damage_taken: d.damage_taken,
+      gold: d.gold,
+      kills: d.kills,
+      deaths: d.deaths,
+      assists: d.assists,
+      participation: d.team_participation,
+      ward: d.ward_placed
+    }))
+    computeMatchMetrics(players, cfg, { duration, calibK: kMap })
+    details.forEach((d, i) => {
+      const p = players[i]
+      writeDetailScores(d.detail_id, p)
+      if (collect) {
+        const pos = p.position || '未分路'
+        if (p.comprehensive_score != null) {
+          agg[pos] = agg[pos] || { sum: 0, sq: 0, n: 0 }
+          agg[pos].sum += p.comprehensive_score
+          agg[pos].sq += p.comprehensive_score * p.comprehensive_score
+          agg[pos].n++
+        }
+      }
+    })
+    touched++
+  }
+  save()
+  return { matches: touched, agg }
+}
+
+function recalcAll() {
+  const r = recalcPass(POS_K, null, false)
+  return { ok: true, matches: r.matches }
+}
+
+/**
+ * 位置公平校准（三遍）：
+ * 1. 按文档阈值先算一遍 → 派生指标落库
+ * 2. 用全库同位置分布生成阈值表（默认 affine 温和标定）→ 重算 → 得到各位置均分/标准差
+ * 3. 按位置标准化并落库
+ * @param {Object} opts { target, method:'affine'|'quantile', strength:0~1, sd }
+ */
+function recalibrate({
+  target = CALIB_TARGET,
+  method = CALIB_METHOD,
+  strength = CALIB_STRENGTH,
+  targetSd = CALIB_TARGET_SD,
+  shrink = CALIB_SHRINK,
+  posKeep = CURRENT_POS_KEEP,
+  winMod = null
+} = {}) {
+  const settings = getSettings()
+  const cfg = settings.weights || DEFAULT_TEMPLATES
+  // 胜负系数幅度：本次调用带了就用新的，否则沿用已保存的
+  const savedTuning = settings.scoring_tuning || {}
+  const winDelta = winMod != null ? clampNum(winMod, 0, 0.3) : savedTuning.winMod != null ? clampNum(savedTuning.winMod, 0, 0.3) : WIN_DELTA
+  setWinMod(winDelta)
+  saveSettings({ scoring_tuning: { posKeep: clampNum(posKeep, 0, 1), winMod: winDelta } })
+
+  // 1) 清掉旧标定，先按文档阈值跑一遍，把派生指标写进库
+  setCalibration(null)
+  recalcPass(null, cfg, false)
+
+  // 2) 取全库明细生成阈值表
+  const rows = all(
+    `SELECT position, damage_ratio, damage_per_min, damage_conversion, tank_ratio, tank_conversion,
+            damage_tank_ratio, gold_per_min, gold_ratio, economy_rate, kda_factor,
+            team_participation AS participation, kill_participation, assist_ratio, death_cost, ward_per_min
+     FROM match_details`
+  )
+  const calib = buildCalibration(rows, { method, shrink })
+  calib.built_at = nowStr()
+  setCalibration(calib)
+  saveSettings({ scoring_calib: calib })
+
+  // 3) 不带位置系数重算，统计各位置均分与标准差
+  const pass2 = recalcPass(null, cfg, true)
+
+  // 4) 位置标准化参数
+  const k = {}
+  const means = {}
+  const sds = {}
+  const samples = {}
+  for (const [pos, v] of Object.entries(pass2.agg)) {
+    samples[pos] = v.n
+    const mean = v.n > 0 ? v.sum / v.n : 0
+    const variance = v.n > 1 ? Math.max(v.sq / v.n - mean * mean, 0) : 0
+    const sd = Math.sqrt(variance)
+    means[pos] = round(mean, 3)
+    sds[pos] = round(sd, 3)
+    k[pos] = v.n >= 10 && sd > 0.05 ? round(clamp(targetSd / sd, CALIB_K_MIN, CALIB_K_MAX), 4) : 1
+  }
+  const detailCount = one('SELECT COUNT(*) AS c FROM match_details')
+  // 每个位置自己的目标分：把旧版的位置差距保留一部分（POS_KEEP），不强行拉成一条直线
+  const anchor = CALIB_POS_ANCHOR
+  const anchorVals = Object.values(anchor)
+  const anchorMid = anchorVals.reduce((s, v) => s + v, 0) / anchorVals.length
+  const targetByPos = {}
+  // 允许的浮动范围随 posKeep 放大：保留 100% 时能还原完整的旧版 1.9 分差距
+  const spread = Math.max(0.6, 1.05 * clampNum(posKeep, 0, 1))
+  for (const pos of Object.keys(means)) {
+    const gap = anchorVals.length && anchor[pos] ? anchor[pos] - anchorMid : 0
+    targetByPos[pos] = round(clamp(target + posKeep * gap, target - spread, target + spread), 2)
+  }
+  const posCalib = {
+    target,
+    targetByPos,
+    pos_keep: posKeep,
+    win_delta: winDelta,
+    model: currentModelId(),
+    target_sd: targetSd,
+    method,
+    strength,
+    shrink,
+    k,
+    mean: means,
+    sd: sds,
+    samples,
+    detail_count: detailCount ? detailCount.c : 0,
+    built_at: nowStr()
+  }
+  saveSettings({ pos_calib: posCalib })
+  POS_K = posCalib
+
+  // 5) 带系数再算一遍落库
+  const pass3 = recalcPass(POS_K, cfg, false)
+
+  return {
+    ok: true,
+    matches: pass3.matches,
+    target,
+    targetByPos,
+    method,
+    strength,
+    means,
+    sd: sds,
+    k,
+    samples: calib.samples,
+    calibrated_metrics: Object.keys(calib.metrics).length,
+    skipped: calib.skipped
+  }
+}
+
+// 数据体检：找出识别明显出错的单元格（经济不合常理、伤转率离谱）
+function dataAudit() {
+  const rows = all(
+    `SELECT d.detail_id, d.match_id, m.match_time, m.season, d.champion_name, d.position,
+            COALESCE(pr.person_name, p.display_name, d.player_id) AS name,
+            d.player_id, d.gold, d.damage, d.damage_taken, d.damage_conversion, d.tank_conversion,
+            d.comprehensive_score
+     FROM match_details d
+     JOIN matches m ON m.match_id = d.match_id
+     LEFT JOIN players p ON p.player_id = d.player_id
+     LEFT JOIN persons pr ON pr.person_id = p.person_id
+     WHERE (d.gold IS NOT NULL AND (d.gold < 2000 OR d.gold > 60000))
+        OR (d.damage_conversion IS NOT NULL AND (d.damage_conversion > 6 OR d.damage_conversion < 0.05))
+     ORDER BY m.match_time DESC, d.detail_id`
+  )
+  return rows.map((r) => {
+    const issues = []
+    if (r.gold != null && r.gold < 2000) issues.push('经济异常偏低')
+    if (r.gold != null && r.gold > 60000) issues.push('经济异常偏高')
+    if (r.damage_conversion != null && r.damage_conversion > 6) issues.push('伤转率异常偏高')
+    if (r.damage_conversion != null && r.damage_conversion < 0.05) issues.push('伤转率异常偏低')
+    return { ...r, issues }
+  })
+}
+
+function dbStats() {
+  const s = fs.existsSync(dbFile) ? fs.statSync(dbFile) : null
+  return { file: dbFile, size: s ? s.size : 0 }
+}
+
+function closeDb() {
+  if (db) {
+    // 不再在退出时落盘：所有写操作已即时 save()，
+    // 这里若用内存副本覆盖文件，会冲掉别的窗口/实例刚写入的数据
+    db.close()
+    db = null
+  }
+}
+
+function replaceDbFromBuffer(buffer) {
+  if (db) db.close()
+  db = new SQL.Database(new Uint8Array(buffer))
+  db.run(SCHEMA)
+  ensureColumns()
+  ensureDefaults()
+  save()
+  // 换库后旧的分位阈值/位置系数不再适用，按新库重新标定
+  try {
+    ensureScoringReady()
+  } catch (e) {
+    console.error('导入备份后重新标定失败:', e.message)
+  }
+  return { ok: true }
+}
+
+function reopen() {
+  if (!dbFile || !fs.existsSync(dbFile)) return
+  if (db) db.close()
+  db = new SQL.Database(new Uint8Array(fs.readFileSync(dbFile)))
+  db.run(SCHEMA)
+  ensureColumns()
+  loadRuntime()
+}
+
+/** 评分体系现状（数据管理页展示用） */
+/**
+ * 切换评分模型：同一个库、同一份基础数据，换一套打分口径后整库重算
+ * @param {String} modelId
+ */
+function setScoringModel(modelId) {
+  const target = String(modelId || 'default')
+  if (!listModels().some((m) => m.id === target)) throw new Error('未知的评分模型: ' + target)
+  loadRuntime()
+  if (currentModelId() === target) {
+    return { model: target, changed: false, matches: 0 }
+  }
+  saveSettings({ scoring_model: target })
+  setModel(target)
+  // 换模型后旧标定不再适用，按当前调参重新标定一次
+  const r = recalibrate({})
+  return { model: target, changed: true, matches: r.matches }
+}
+
+function scoringInfo() {
+  const s = getSettings()
+  const calib = s.scoring_calib || null
+  const posCalib = s.pos_calib || null
+  const weights = s.weights || DEFAULT_TEMPLATES
+  const byPos = all(
+    `SELECT COALESCE(position,'未分路') AS position, COUNT(*) AS games,
+            ROUND(AVG(comprehensive_score),2) AS avg_score,
+            MIN(comprehensive_score) AS min_score, MAX(comprehensive_score) AS max_score
+     FROM match_details WHERE comprehensive_score IS NOT NULL
+     GROUP BY COALESCE(position,'未分路') ORDER BY games DESC`
+  )
+  const overall = one(
+    `SELECT COUNT(*) AS games, ROUND(AVG(comprehensive_score),2) AS avg_score,
+            ROUND(MIN(comprehensive_score),2) AS min_score, ROUND(MAX(comprehensive_score),2) AS max_score
+     FROM match_details WHERE comprehensive_score IS NOT NULL`
+  )
+  return {
+    version: SCORING_VERSION,
+    model: (() => {
+      const m = currentModel()
+      return { id: m.id, label: m.label, version: m.version, desc: m.desc }
+    })(),
+    models: listModels(),
+    mode: (calib && calib.mode) || 'doc',
+    shrink: calib && calib.shrink != null ? calib.shrink : CALIB_SHRINK,
+    target: (posCalib && posCalib.target) || CALIB_TARGET,
+    targetByPos: (posCalib && posCalib.targetByPos) || null,
+    pos_keep: posCalib && posCalib.pos_keep != null ? posCalib.pos_keep : CURRENT_POS_KEEP,
+    win_delta: posCalib && posCalib.win_delta != null ? posCalib.win_delta : getWinMod().delta,
+    win_mod: getWinMod(),
+    calib_built_at: calib ? calib.built_at : null,
+    calib_samples: calib ? calib.samples : null,
+    k: (posCalib && posCalib.k) || null,
+    mean: (posCalib && posCalib.mean) || null,
+    sd: (posCalib && posCalib.sd) || null,
+    weights_version: weights.version,
+    calibrated: !!(posCalib && posCalib.k && Object.keys(posCalib.k).length),
+    drift: (() => {
+      const cur = one('SELECT COUNT(*) AS c FROM match_details')
+      const base = (posCalib && posCalib.detail_count) || 0
+      return Math.max((cur ? cur.c : 0) - base, 0)
+    })(),
+    dim: weights.positions ? weights.positions['上单'].dim : null,
+    dims: Object.fromEntries(
+      ['上单', '打野', '中单', 'ADC', '辅助'].map((p) => [p, (weights.positions && weights.positions[p] && weights.positions[p].dim) || null])
+    ),
+    byPos,
+    overall
+  }
+}
+
+module.exports = {
+  init,
+  save,
+  listChampions,
+  addChampion,
+  updateChampion,
+  deleteChampion,
+  saveMatch,
+  updateMatch,
+  saveMatchEdit,
+  listMatches,
+  getMatch,
+  deleteMatch,
+  ranking,
+  playerDetail,
+  overview,
+  listPlayers,
+  listAccounts,
+  listPersons,
+  createPerson,
+  renamePerson,
+  deletePerson,
+  bindAccounts,
+  unbindAccounts,
+  championSuggestions,
+  listSeasons,
+  addSeason,
+  deleteSeason,
+  getSettings,
+  saveSettings,
+  recalcAll,
+  recalibrate,
+  setScoringModel,
+  scoringInfo,
+  previewMetrics,
+  exportDetails,
+  dataAudit,
+  dbStats,
+  closeDb,
+  replaceDbFromBuffer,
+  reopen
+}
+

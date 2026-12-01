@@ -1,0 +1,521 @@
+<template>
+  <div class="main">
+    <div class="page-head">
+      <h2 class="page-title">对局列表</h2>
+      <span class="page-desc">全部历史对局，支持按赛季、选手、关键词筛选并查看单局明细</span>
+    </div>
+
+    <div class="page-body">
+      <div class="card">
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px">
+          <el-input
+            v-model="filters.keyword"
+            placeholder="搜索时间、选手或账号"
+            size="small"
+            style="width: 220px"
+            clearable
+            @change="load"
+          >
+            <template #prefix><el-icon><Search /></el-icon></template>
+          </el-input>
+          <el-select v-model="filters.season" size="small" style="width: 140px" @change="load">
+            <el-option label="全部赛季" value="all" />
+            <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+          </el-select>
+          <el-select v-model="filters.position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="load">
+            <el-option v-for="p in POSITIONS" :key="p" :label="p" :value="p" />
+          </el-select>
+          <el-select
+            v-model="filters.champion"
+            size="small"
+            style="width: 150px"
+            clearable
+            filterable
+            placeholder="全部英雄"
+            @change="load"
+          >
+            <el-option v-for="c in champions" :key="c.champion_name" :label="c.champion_name" :value="c.champion_name" />
+          </el-select>
+          <span style="flex: 1"></span>
+          <el-button size="small" @click="load"><el-icon><Refresh /></el-icon><span>刷新</span></el-button>
+          <el-button v-if="isAdmin" size="small" @click="exportList">导出列表</el-button>
+        </div>
+
+        <el-table :data="rows" size="small" border style="width: 100%" @row-dblclick="openDetail">
+          <el-table-column label="#" type="index" width="48" />
+          <el-table-column label="对局时间" width="150">
+            <template #default="{ row }">
+              <span class="mono">{{ row.match_time || '—' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="时长" width="72">
+            <template #default="{ row }">{{ row.duration ? row.duration + ' 分' : '—' }}</template>
+          </el-table-column>
+          <el-table-column label="比分（败/胜）" width="120">
+            <template #default="{ row }">
+              <span class="mono tag-lose">{{ row.team_red_kills }}</span>
+              <span class="muted"> : </span>
+              <span class="mono tag-win">{{ row.team_blue_kills }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="赛季" width="100">
+            <template #default="{ row }">{{ row.season }}</template>
+          </el-table-column>
+          <el-table-column label="选手阵容" min-width="360">
+            <template #default="{ row }">
+              <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                <el-tag
+                  v-for="d in row.details"
+                  :key="d.detail_id"
+                  size="small"
+                  :class="d.is_win ? 'team-blue' : 'team-red'"
+                  effect="plain"
+                >
+                  {{ d.name || d.display_name || d.player_id }}<span v-if="d.champion_name" class="muted">·{{ d.champion_name }}</span>
+                  <span v-if="d.is_mvp" style="color: #ffd166; margin-left: 2px">★</span>
+                </el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="平均评分" width="98" align="center">
+            <template #default="{ row }">
+              <template v-if="avgScore(row) != null">
+                <span style="color: var(--gold); font-weight: 700">{{ fmt(avgScore(row), 1) }}</span>
+                <span class="grade-tag" :style="{ color: gradeOf(avgScore(row)).color }">
+                  {{ gradeOf(avgScore(row)).letter }}
+                </span>
+              </template>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="132" fixed="right" align="center">
+            <template #default="{ row }">
+              <el-button size="small" text type="primary" @click="openDetail(row)">详情</el-button>
+              <el-button v-if="isAdmin" size="small" text type="danger" @click="remove(row)">删除</el-button>
+            </template>
+          </el-table-column>
+          <template #empty><div class="empty-tip">还没有对局数据，先去「对局录入」上传截图吧</div></template>
+        </el-table>
+      </div>
+    </div>
+
+    <el-drawer v-model="drawer" title="对局详情" size="62%">
+      <div v-if="detail">
+        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
+          <span class="muted" style="font-size: 12px">识别有误可直接改：英雄、位置、战绩、经济、承伤、插眼、胜负，保存后本局评分与排名自动重算</span>
+          <span style="flex: 1"></span>
+          <el-button v-if="isAdmin" size="small" type="primary" plain @click="openEdit">编辑对局</el-button>
+        </div>
+        <div class="kpi-row" style="margin-bottom: 14px">
+          <div class="kpi">
+            <div class="kpi-label">对局时间</div>
+            <div class="kpi-value" style="font-size: 16px">{{ detail.match.match_time }}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">比赛时长</div>
+            <div class="kpi-value" style="font-size: 16px">{{ detail.match.duration }} 分钟</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">比分（败/胜）</div>
+            <div class="kpi-value" style="font-size: 16px">
+              <span class="tag-lose">{{ detail.match.team_red_kills }}</span> :
+              <span class="tag-win">{{ detail.match.team_blue_kills }}</span>
+            </div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">赛季</div>
+            <div class="kpi-value" style="font-size: 16px">{{ detail.match.season }}</div>
+          </div>
+        </div>
+
+        <el-table :data="detail.details" size="small" border style="width: 100%">
+          <el-table-column label="阵营" width="62">
+            <template #default="{ row }">
+              <span :class="row.is_win ? 'tag-win' : 'tag-lose'">{{ row.is_win ? '胜' : '负' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="选手" width="140">
+            <template #default="{ row }">
+              <span style="font-weight: 600">{{ row.name || row.display_name || row.player_id }}</span>
+              <span v-if="row.person_name && row.display_name !== row.person_name" class="muted" style="font-size: 11px">
+                ({{ row.display_name }})
+              </span>
+              <span v-if="row.is_mvp" style="color: #ffd166">★</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="英雄" width="90" prop="champion_name" />
+          <el-table-column label="位置" width="60" prop="position" />
+          <el-table-column label="KDA" width="86">
+            <template #default="{ row }">{{ row.kills }}/{{ row.deaths }}/{{ row.assists }}</template>
+          </el-table-column>
+          <el-table-column label="金钱" width="76">
+            <template #default="{ row }">{{ kNumber(row.gold) }}</template>
+          </el-table-column>
+          <el-table-column label="伤害" width="76">
+            <template #default="{ row }">{{ kNumber(row.damage) }}</template>
+          </el-table-column>
+          <el-table-column label="承伤" width="76">
+            <template #default="{ row }">{{ kNumber(row.damage_taken) }}</template>
+          </el-table-column>
+          <el-table-column label="伤害占比" width="80">
+            <template #default="{ row }">{{ pct(row.damage_ratio) }}</template>
+          </el-table-column>
+          <el-table-column label="承伤占比" width="80">
+            <template #default="{ row }">{{ pct(row.tank_ratio) }}</template>
+          </el-table-column>
+          <el-table-column label="伤害转化" width="80">
+            <template #default="{ row }">{{ fmt(row.damage_conversion, 1) }}</template>
+          </el-table-column>
+          <el-table-column label="经济兑现" width="80">
+            <template #default="{ row }">
+              <span :class="row.economy_rate >= 1 ? 'tag-win' : ''">{{ fmt(row.economy_rate, 2) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="分钟伤害" width="84">
+            <template #default="{ row }">{{ row.damage_per_min ?? '—' }}</template>
+          </el-table-column>
+          <el-table-column label="分钟插眼" width="84">
+            <template #default="{ row }">{{ fmt(row.ward_per_min, 2) }}</template>
+          </el-table-column>
+          <el-table-column label="参团" width="66">
+            <template #default="{ row }">{{ pct(row.team_participation) }}</template>
+          </el-table-column>
+          <el-table-column label="评分" width="92">
+            <template #default="{ row }">
+              <span style="color: var(--gold); font-weight: 700">{{ fmt(row.comprehensive_score, 1) }}</span>
+              <span class="grade-tag" :style="{ color: gradeOf(row.comprehensive_score).color }">
+                {{ gradeOf(row.comprehensive_score).letter }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="标签" min-width="150">
+            <template #default="{ row }">
+              <el-tag v-for="t in parseTags(row.tags)" :key="t" size="small" effect="plain" style="margin: 1px 3px 1px 0">
+                {{ t }}
+              </el-tag>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <div class="card" style="margin-top: 16px">
+          <div class="card-title">原始截图</div>
+          <el-row :gutter="12">
+            <el-col :span="12">
+              <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">基础数据</div>
+              <el-image
+                v-if="baseShot"
+                :src="baseShot"
+                fit="contain"
+                style="width: 100%; max-height: 240px; border-radius: 8px"
+                :preview-src-list="[baseShot]"
+                preview-teleported
+              />
+              <div v-else class="muted">无</div>
+            </el-col>
+            <el-col :span="12">
+              <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">高阶数据</div>
+              <el-image
+                v-if="advShot"
+                :src="advShot"
+                fit="contain"
+                style="width: 100%; max-height: 240px; border-radius: 8px"
+                :preview-src-list="[advShot]"
+                preview-teleported
+              />
+              <div v-else class="muted">无</div>
+            </el-col>
+          </el-row>
+        </div>
+      </div>
+    </el-drawer>
+
+    <el-dialog v-model="editOpen" title="编辑对局" width="1180px" top="5vh" destroy-on-close>
+      <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px">
+        <div>
+          <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">对局时间</div>
+          <el-input v-model="editMeta.match_time" size="small" style="width: 170px" placeholder="2026-11-27 21:24" />
+        </div>
+        <div>
+          <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">时长（分钟）</div>
+          <el-input-number v-model="editMeta.duration" :min="1" :max="180" :controls="false" size="small" style="width: 110px" />
+        </div>
+        <div>
+          <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">赛季</div>
+          <el-select v-model="editMeta.season" size="small" style="width: 140px" filterable allow-create>
+            <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+          </el-select>
+        </div>
+        <div style="flex: 1; min-width: 200px">
+          <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">备注</div>
+          <el-input v-model="editMeta.notes" size="small" placeholder="选填" />
+        </div>
+      </div>
+
+      <el-table :data="editRows" size="small" border max-height="480">
+        <el-table-column label="阵营" width="92">
+          <template #default="{ row }">
+            <el-select v-model="row.is_win" size="small">
+              <el-option label="胜" :value="1" />
+              <el-option label="负" :value="0" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="选手 / 账号" width="150">
+          <template #default="{ row }">
+            <span style="font-weight: 600">{{ row.name || row.player_id }}</span>
+            <div v-if="row.player_id && row.name !== row.player_id" class="muted" style="font-size: 10.5px">
+              {{ row.player_id }}
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="英雄" width="150">
+          <template #default="{ row }">
+            <el-select v-model="row.champion_name" size="small" filterable clearable allow-create placeholder="选择/输入英雄">
+              <el-option v-for="c in champions" :key="c.champion_name" :label="c.champion_name" :value="c.champion_name" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="位置" width="100">
+          <template #default="{ row }">
+            <el-select v-model="row.position" size="small" clearable placeholder="位置">
+              <el-option v-for="p in POSITIONS" :key="p" :label="p" :value="p" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="K / D / A" width="182">
+          <template #default="{ row }">
+            <div style="display: flex; gap: 4px">
+              <el-input-number v-model="row.kills" :min="0" :max="99" :controls="false" size="small" style="width: 54px" />
+              <el-input-number v-model="row.deaths" :min="0" :max="99" :controls="false" size="small" style="width: 54px" />
+              <el-input-number v-model="row.assists" :min="0" :max="99" :controls="false" size="small" style="width: 54px" />
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="经济" width="86">
+          <template #default="{ row }">
+            <el-input-number v-model="row.gold" :min="0" :max="999999" :controls="false" size="small" style="width: 74px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="伤害" width="86">
+          <template #default="{ row }">
+            <el-input-number v-model="row.damage" :min="0" :max="999999" :controls="false" size="small" style="width: 74px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="承伤" width="86">
+          <template #default="{ row }">
+            <el-input-number v-model="row.damage_taken" :min="0" :max="999999" :controls="false" size="small" style="width: 74px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="参团%" width="80">
+          <template #default="{ row }">
+            <el-input-number v-model="row.team_participation" :min="0" :max="100" :controls="false" size="small" style="width: 68px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="插眼" width="76">
+          <template #default="{ row }">
+            <el-input-number v-model="row.ward_placed" :min="0" :max="99" :controls="false" size="small" style="width: 64px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="MVP" width="62" align="center">
+          <template #default="{ row }">
+            <el-checkbox :model-value="!!row.is_mvp" @change="(v) => toggleMvp(row, v)" />
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div class="muted" style="font-size: 11.5px; margin-top: 8px">
+        顶部比分会在保存时按两队击杀合计自动同步；只改已有记录，不会新增或删除选手，选手绑定与截图都保留。
+      </div>
+
+      <template #footer>
+        <el-button size="small" @click="editOpen = false">取消</el-button>
+        <el-button size="small" type="primary" :loading="saving" @click="saveEdit">保存并重算评分</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { api, db, POSITIONS, fmt, kNumber, parseTags } from '../api'
+import { isAdmin } from '../auth'
+import { gradeOf } from '../scoring'
+
+const emit = defineEmits(['changed'])
+
+const rows = ref([])
+const seasons = ref([])
+const champions = ref([])
+const filters = reactive({ keyword: '', season: 'all', position: '', champion: '' })
+const drawer = ref(false)
+const detail = ref(null)
+const baseShot = ref(null)
+const advShot = ref(null)
+
+// 百分比展示：缺数据时显示 —，不拼接多余的 %
+function pct(v, digits = 1) {
+  if (v == null || v === '' || Number.isNaN(Number(v))) return '—'
+  return `${fmt(v, digits)}%`
+}
+
+// 单场对局的平均评分（10 名选手综合评分均值），无评分返回 null
+function avgScore(row) {
+  const list = (row.details || []).map((d) => Number(d.comprehensive_score)).filter((v) => Number.isFinite(v) && v > 0)
+  if (!list.length) return null
+  return list.reduce((a, b) => a + b, 0) / list.length
+}
+
+async function load() {
+  const res = await db('listMatches', {
+    keyword: filters.keyword || undefined,
+    season: filters.season,
+    position: filters.position || undefined,
+    champion: filters.champion || undefined,
+    limit: 1000
+  })
+  rows.value = res.rows
+}
+
+async function openDetail(row) {
+  const d = await db('getMatch', row.match_id || row)
+  if (!d) return
+  detail.value = d
+  drawer.value = true
+  baseShot.value = d.match.screenshot_base_path
+    ? await api.readImageDataUrl(d.match.screenshot_base_path)
+    : null
+  advShot.value = d.match.screenshot_advanced_path
+    ? await api.readImageDataUrl(d.match.screenshot_advanced_path)
+    : null
+}
+
+const editOpen = ref(false)
+const editRows = ref([])
+const editMeta = ref({ match_time: '', duration: 0, season: '', notes: '' })
+const saving = ref(false)
+
+function openEdit() {
+  if (!detail.value) return
+  const m = detail.value.match
+  editMeta.value = {
+    match_time: m.match_time || '',
+    duration: m.duration || 0,
+    season: m.season || 'default',
+    notes: m.notes || ''
+  }
+  editRows.value = (detail.value.details || []).map((d) => ({
+    detail_id: d.detail_id,
+    player_id: d.player_id,
+    name: d.name || d.display_name || d.player_id,
+    champion_name: d.champion_name || '',
+    position: d.position || '',
+    is_win: d.is_win ? 1 : 0,
+    is_mvp: d.is_mvp ? 1 : 0,
+    kills: d.kills || 0,
+    deaths: d.deaths || 0,
+    assists: d.assists || 0,
+    gold: d.gold || 0,
+    damage: d.damage || 0,
+    damage_taken: d.damage_taken ?? 0,
+    team_participation: d.team_participation ?? 0,
+    ward_placed: d.ward_placed ?? 0
+  }))
+  editOpen.value = true
+}
+
+// 一局只留一个 MVP
+function toggleMvp(row, checked) {
+  editRows.value.forEach((r) => {
+    if (r === row) r.is_mvp = checked ? 1 : 0
+    else if (checked) r.is_mvp = 0
+  })
+}
+
+async function saveEdit() {
+  if (!detail.value) return
+  saving.value = true
+  try {
+    // 用普通对象（不能直接把 ref 里的 Proxy 丢给 IPC，会报 could not be cloned）
+    const payload = {
+      matchId: detail.value.match.match_id,
+      match: {
+        match_time: editMeta.value.match_time,
+        duration: Number(editMeta.value.duration) || 0,
+        season: editMeta.value.season,
+        notes: editMeta.value.notes || ''
+      },
+      details: editRows.value.map((r) => ({
+        detail_id: r.detail_id,
+        champion_name: r.champion_name || '',
+        position: r.position || '',
+        is_win: r.is_win ? 1 : 0,
+        is_mvp: r.is_mvp ? 1 : 0,
+        kills: Number(r.kills) || 0,
+        deaths: Number(r.deaths) || 0,
+        assists: Number(r.assists) || 0,
+        gold: Number(r.gold) || 0,
+        damage: Number(r.damage) || 0,
+        damage_taken: r.damage_taken === '' ? null : Number(r.damage_taken),
+        team_participation: r.team_participation === '' ? null : Number(r.team_participation),
+        ward_placed: r.ward_placed === '' ? null : Number(r.ward_placed)
+      }))
+    }
+    const res = await db('saveMatchEdit', payload)
+    if (res?.ok) {
+      detail.value = res.data
+      ElMessage.success('已保存，本局评分与排名已重算')
+      emit('changed')
+      await load()
+    } else {
+      ElMessage.error('保存失败')
+    }
+  } catch (e) {
+    ElMessage.error('保存失败：' + (e?.message || e))
+  } finally {
+    saving.value = false
+    editOpen.value = false
+  }
+}
+
+async function remove(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除 ${row.match_time} 这场对局？删除后不可恢复。`, '删除对局', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消'
+    })
+  } catch (e) {
+    return
+  }
+  await db('deleteMatch', row.match_id)
+  ElMessage.success('已删除')
+  emit('changed')
+  load()
+}
+
+async function exportList() {
+  const headers = ['对局ID', '对局时间', '时长(分)', '败方击杀', '胜方击杀', '赛季', '平均评分(0-10)', '评级', '选手阵容']
+  const data = rows.value.map((r) => [
+    r.match_id,
+    r.match_time,
+    r.duration,
+    r.team_red_kills,
+    r.team_blue_kills,
+    r.season,
+    avgScore(r) == null ? '' : avgScore(r).toFixed(1),
+    avgScore(r) == null ? '' : gradeOf(avgScore(r)).letter,
+    (r.details || [])
+      .map((d) => `${d.name || d.display_name || d.player_id}${d.champion_name ? '(' + d.champion_name + ')' : ''}`)
+      .join(' / ')
+  ])
+  const res = await api.exportCsv({ filename: `对局列表-${Date.now()}.csv`, headers, rows: data })
+  if (res?.ok) ElMessage.success('已导出：' + res.path)
+}
+
+onMounted(async () => {
+  seasons.value = await db('listSeasons')
+  champions.value = await db('listChampions')
+  await load()
+})
+</script>

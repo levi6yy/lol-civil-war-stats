@@ -1,0 +1,259 @@
+// 与后端通信的薄封装：桌面版走 Electron IPC，网页版走 /api/*
+import { reactive } from 'vue'
+
+// ---------------- 网页版适配层 ----------------
+function downloadBlob(filename, blob) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename || 'export.csv'
+  document.body.appendChild(a)
+  a.click()
+  setTimeout(() => {
+    URL.revokeObjectURL(url)
+    a.remove()
+  }, 1000)
+}
+
+function csvText(headers, rows) {
+  const esc = (v) => {
+    if (v == null) return ''
+    const s = String(v)
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s
+  }
+  const lines = [headers.map(esc).join(',')]
+  for (const r of rows || []) lines.push(r.map(esc).join(','))
+  return '\ufeff' + lines.join('\r\n')
+}
+
+async function postJson(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify(body ?? {})
+  })
+  let j = null
+  try {
+    j = await r.json()
+  } catch (e) {
+    throw new Error('服务端返回异常（HTTP ' + r.status + '）')
+  }
+  if (!r.ok || j.ok === false) throw new Error(j.error || '请求失败（' + r.status + '）')
+  return j
+}
+
+function pickFiles(multiple = true) {
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.accept = 'image/*'
+    input.multiple = multiple
+    input.style.display = 'none'
+    document.body.appendChild(input)
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files || [])
+      input.remove()
+      resolve(files)
+    })
+    // 用户取消时不会触发 change，靠 focus 兜底
+    window.addEventListener(
+      'focus',
+      () => {
+        setTimeout(() => {
+          if (document.body.contains(input) && !input.files.length) {
+            input.remove()
+            resolve([])
+          }
+        }, 800)
+      },
+      { once: true }
+    )
+    input.click()
+  })
+}
+
+async function uploadOne(file) {
+  const r = await fetch('/api/upload', {
+    method: 'POST',
+    headers: { 'Content-Type': file.type || 'application/octet-stream', 'x-filename': encodeURIComponent(file.name || 'shot.png') },
+    credentials: 'same-origin',
+    body: file
+  })
+  const j = await r.json()
+  if (!r.ok || !j.ok) throw new Error(j.error || '上传失败')
+  return j.id
+}
+
+function installWebApi() {
+  if (window.api) return
+  window.api = {
+    async db(action, payload) {
+      const j = await postJson('/api/db/' + action, payload ?? {})
+      return j.data
+    },
+    async appInfo() {
+      try {
+        const r = await fetch('/api/config', { credentials: 'same-origin' })
+        const j = await r.json()
+        return { dataDir: j.dataDir || '服务器统一存储', version: j.version, dev: false, web: true }
+      } catch (e) {
+        return { dataDir: '服务器统一存储', version: '', dev: false, web: true }
+      }
+    },
+    async openDataDir() {
+      return { ok: false, error: '网页版不能直接打开服务器目录' }
+    },
+    async pickImages() {
+      const files = await pickFiles(true)
+      const ids = []
+      for (const f of files) {
+        try {
+          ids.push(await uploadOne(f))
+        } catch (e) {
+          console.warn('上传失败', e)
+        }
+      }
+      return ids
+    },
+    async uploadFile(file) {
+      return uploadOne(file)
+    },
+    async importImages(paths) {
+      // 网页版上传时已经落到服务器，这里原样返回
+      return paths || []
+    },
+    async readImageDataUrl(p) {
+      if (!p) return null
+      const s = String(p)
+      if (/^[a-f0-9]{24}\.(png|jpg|jpeg|webp|bmp)$/i.test(s)) return '/api/image/' + s
+      const name = s.split(/[\\/]/).pop()
+      return '/api/shot/' + encodeURIComponent(name)
+    },
+    async readClipboardImage() {
+      if (!navigator.clipboard || !navigator.clipboard.read) throw new Error('当前浏览器不支持读取剪贴板图片，请用「点击选择」上传')
+      const items = await navigator.clipboard.read()
+      for (const it of items) {
+        const type = (it.types || []).find((t) => t.startsWith('image/'))
+        if (!type) continue
+        const blob = await it.getType(type)
+        const file = new File([blob], 'clip-' + Date.now() + '.png', { type })
+        const id = await uploadOne(file)
+        return { path: id }
+      }
+      throw new Error('剪贴板里没有图片')
+    },
+    async recognize(paths) {
+      const j = await postJson('/api/ocr', { ids: paths })
+      return { results: j.results }
+    },
+    async parseMatch(payload) {
+      const j = await postJson('/api/parse/match', payload)
+      return j.data
+    },
+    async parseText(payload) {
+      return postJson('/api/parse/text', payload)
+    },
+    async matchAvatars(payload) {
+      return postJson('/api/avatars', payload)
+    },
+    async exportCsv({ filename, headers, rows }) {
+      const blob = new Blob([csvText(headers, rows)], { type: 'text/csv;charset=utf-8' })
+      downloadBlob(filename, blob)
+      return { ok: true, path: '浏览器下载：' + filename }
+    },
+    async backupDb() {
+      const a = document.createElement('a')
+      a.href = '/api/admin/backup'
+      a.download = ''
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      return { ok: true, path: '浏览器下载目录' }
+    },
+    async restoreDb() {
+      const files = await pickFiles(false)
+      if (!files.length) return { ok: false }
+      const buf = await files[0].arrayBuffer()
+      const r = await fetch('/api/admin/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        credentials: 'same-origin',
+        body: buf
+      })
+      const j = await r.json()
+      if (!r.ok || !j.ok) throw new Error(j.error || '恢复失败')
+      return { ok: true, backup: j.backup }
+    },
+    authMe: null
+  }
+}
+
+if (typeof window !== 'undefined') installWebApi()
+
+export const api = window.api
+
+// 轻量跨页状态（比如从排行榜点进某个选手）
+export const ui = reactive({ focusPlayer: null, focusPerson: null })
+
+export const db = (action, payload) => window.api.db(action, payload)
+
+export const POSITIONS = ['上单', '打野', '中单', 'ADC', '辅助']
+
+export const METRICS = [
+  { key: 'avg_score', label: '综合评分', unit: '', digits: 1, kind: 'score' },
+  { key: 'win_rate', label: '胜率', unit: '%', digits: 1, kind: 'pct' },
+  { key: 'games', label: '总场次', unit: '场', digits: 0 },
+  { key: 'wins', label: '胜场', unit: '场', digits: 0 },
+  { key: 'avg_kda', label: '场均KDA', unit: '', digits: 2 },
+  { key: 'avg_kills', label: '场均击杀', unit: '', digits: 2 },
+  { key: 'avg_deaths', label: '场均死亡', unit: '', digits: 2 },
+  { key: 'avg_assists', label: '场均助攻', unit: '', digits: 2 },
+  { key: 'avg_damage', label: '场均伤害', unit: '', digits: 0, group: 1 },
+  { key: 'avg_tank', label: '场均承伤', unit: '', digits: 0, group: 1 },
+  { key: 'avg_gold', label: '场均经济', unit: '', digits: 0, group: 1 },
+  { key: 'avg_damage_ratio', label: '场均伤害占比', unit: '%', digits: 1 },
+  { key: 'avg_tank_ratio', label: '场均承伤占比', unit: '%', digits: 1 },
+  { key: 'avg_damage_conversion', label: '场均伤害转化率', unit: ' 倍', digits: 2 },
+  { key: 'avg_tank_conversion', label: '场均承伤差', unit: ' pt', digits: 2 },
+  { key: 'avg_participation', label: '场均参团率', unit: '%', digits: 1 },
+  { key: 'avg_economy', label: '场均经济兑现率', unit: '', digits: 2 },
+  { key: 'avg_damage_per_min', label: '分钟伤害', unit: '', digits: 0 },
+  { key: 'avg_ward_per_min', label: '分钟插眼', unit: '', digits: 2 },
+  { key: 'avg_ward', label: '场均插眼', unit: '', digits: 1 },
+  { key: 'mvp_count', label: 'MVP次数', unit: '次', digits: 0 }
+]
+
+export function metricDef(key) {
+  return METRICS.find((m) => m.key === key) || METRICS[0]
+}
+
+export function fmt(v, digits = 1, fallback = '—') {
+  if (v == null || v === '' || Number.isNaN(Number(v))) return fallback
+  const n = Number(v)
+  return n.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+
+export function kNumber(v) {
+  if (v == null || v === '') return '—'
+  const n = Number(v)
+  if (Math.abs(n) >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k'
+  return String(n)
+}
+
+export function viewValue(row, key) {
+  const def = metricDef(key)
+  return fmt(row && row[key], def.digits)
+}
+
+// 标签字段在库里是 JSON 字符串，统一在这里安全解析
+export function parseTags(raw) {
+  if (!raw) return []
+  if (Array.isArray(raw)) return raw
+  try {
+    const v = JSON.parse(raw)
+    return Array.isArray(v) ? v : []
+  } catch (e) {
+    return []
+  }
+}

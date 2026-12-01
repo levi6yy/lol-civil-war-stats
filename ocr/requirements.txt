@@ -1,0 +1,7 @@
+# 离线 OCR 依赖（项目内 .venv 使用）
+# 说明：onnxruntime 必须锁 1.20.1
+# 1.22 / 1.32 在本机（VC 运行库较旧）加载 pyd 时会崩溃，1.20.1 实测正常
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.20.1
+numpy==2.2.6
+pillow

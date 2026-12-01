@@ -1,0 +1,358 @@
+<template>
+  <div class="main">
+    <div class="page-head">
+      <h2 class="page-title">综合排行榜</h2>
+      <span class="page-desc">按任意指标排序，可按位置与赛季筛选，点击选手查看英雄池</span>
+    </div>
+
+    <div class="page-body">
+      <div class="card">
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; align-items: center">
+          <el-select v-model="metric" size="small" style="width: 176px" @change="load">
+            <el-option v-for="m in METRICS" :key="m.key" :label="m.label" :value="m.key" />
+          </el-select>
+          <el-radio-group v-model="order" size="small" @change="load">
+            <el-radio-button label="desc">从高到低</el-radio-button>
+            <el-radio-button label="asc">从低到高</el-radio-button>
+          </el-radio-group>
+          <el-select v-model="position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="load">
+            <el-option v-for="p in POSITIONS" :key="p" :label="p" :value="p" />
+          </el-select>
+          <el-select v-model="season" size="small" style="width: 130px" @change="load">
+            <el-option label="全部赛季" value="all" />
+            <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+          </el-select>
+          <el-input-number v-model="minGames" :min="1" :max="50" size="small" style="width: 110px" @change="load" />
+          <span class="muted" style="font-size: 12px">最少场次（默认 4，避免 1~2 场的样本占前排）</span>
+          <span style="flex: 1"></span>
+          <el-button size="small" @click="exportRanking">导出排行榜</el-button>
+        </div>
+
+        <el-table :data="rows" size="small" border style="width: 100%" @row-click="showPlayer">
+          <el-table-column label="排名" width="64" align="center">
+            <template #default="{ $index }">
+              <span :class="'rank-' + ($index + 1)">{{ $index + 1 }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="选手" min-width="170">
+            <template #default="{ row }">
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+                <span style="font-weight: 600">{{ row.name || row.display_name || row.player_id }}</span>
+                <el-tag v-if="row.person_id" size="small" effect="plain" type="warning">
+                  {{ (row.accounts || []).length }} 个账号
+                </el-tag>
+                <span v-else class="muted" style="font-size: 11px">未绑定</span>
+              </div>
+              <div v-if="(row.accounts || []).length > 1" class="muted" style="font-size: 11px">
+                {{ row.accounts.join(' / ') }}
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column :label="currentMetric.label" width="190">
+            <template #default="{ row }">
+              <div class="bar-cell">
+                <span class="mono" :style="{ color: 'var(--gold)', fontWeight: 700, minWidth: '52px' }">
+                  {{ metricText(row) }}
+                </span>
+                <div class="bar-track"><div class="bar" :style="{ width: barWidth(row[metric]) }"></div></div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="评级" width="72" align="center">
+            <template #default="{ row }">
+              <span class="grade-tag" :style="{ color: gradeOf(row.avg_score).color }">
+                {{ gradeOf(row.avg_score).letter }}
+              </span>
+              <div class="muted" style="font-size: 10.5px">{{ gradeOf(row.avg_score).label }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="场次" width="66" align="center">
+            <template #default="{ row }">{{ row.games }}</template>
+          </el-table-column>
+          <el-table-column label="胜场" width="66" align="center">
+            <template #default="{ row }">{{ row.wins }}</template>
+          </el-table-column>
+          <el-table-column label="胜率" width="78" align="center">
+            <template #default="{ row }">
+              <span :class="row.win_rate >= 50 ? 'tag-win' : 'tag-lose'">{{ pct(row.win_rate) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="常用英雄" min-width="196">
+            <template #default="{ row }">
+              <div v-if="row.champions_sparse" class="muted" style="font-size: 11.5px">
+                英雄分散（{{ row.champ_count }} 个英雄，均未满 2 场）
+              </div>
+              <div v-else-if="(row.champions || []).length" style="display: flex; flex-direction: column; gap: 3px">
+                <div
+                  v-for="c in row.champions.slice(0, 2)"
+                  :key="c.champion"
+                  style="display: flex; align-items: center; gap: 6px; font-size: 12px"
+                >
+                  <span style="font-weight: 600">{{ c.champion }}</span>
+                  <span class="muted" style="font-size: 11px">{{ c.games }} 场</span>
+                  <span :class="c.win_rate >= 50 ? 'tag-win' : 'tag-lose'" class="mono" style="font-size: 11.5px">
+                    {{ c.win_rate }}%
+                  </span>
+                </div>
+                <el-tooltip v-if="row.champions.length > 2" placement="top">
+                  <template #content>
+                    <div v-for="c in row.champions.slice(2)" :key="c.champion">
+                      {{ c.champion }} · {{ c.games }} 场 · {{ c.win_rate }}%
+                    </div>
+                  </template>
+                  <span class="muted" style="font-size: 11px; cursor: default">
+                    还有 {{ row.champions.length - 2 }} 个英雄
+                  </span>
+                </el-tooltip>
+              </div>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="常用位置" width="150">
+            <template #default="{ row }">
+              <div v-if="row.main_position">
+                <div style="display: flex; align-items: center; gap: 6px">
+                  <span class="mono" style="font-weight: 600; font-size: 12.5px">{{ row.main_position }}</span>
+                  <span class="muted" style="font-size: 11px">{{ row.main_position_games }} 场 · {{ row.main_position_share }}%</span>
+                </div>
+                <div v-if="(row.positions || []).length > 1" class="muted" style="font-size: 10.5px; margin-top: 2px">
+                  兼 {{ (row.positions || []).slice(1).map((p) => p.position + " " + p.games + "场").join(" / ") }}
+                </div>
+              </div>
+              <span v-else class="muted">—</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="场均KDA" width="86" align="center">
+            <template #default="{ row }">{{ fmt(row.avg_kda, 2) }}</template>
+          </el-table-column>
+          <el-table-column label="击杀/死亡/助攻" width="126" align="center">
+            <template #default="{ row }">
+              <span class="mono">{{ fmt(row.avg_kills, 1) }}/{{ fmt(row.avg_deaths, 1) }}/{{ fmt(row.avg_assists, 1) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="场均伤害" width="92" align="center">
+            <template #default="{ row }">{{ kNumber(row.avg_damage) }}</template>
+          </el-table-column>
+          <el-table-column label="场均承伤" width="92" align="center">
+            <template #default="{ row }">{{ kNumber(row.avg_tank) }}</template>
+          </el-table-column>
+          <el-table-column label="场均经济" width="92" align="center">
+            <template #default="{ row }">{{ kNumber(row.avg_gold) }}</template>
+          </el-table-column>
+          <el-table-column label="场均参团" width="86" align="center">
+            <template #default="{ row }">{{ pct(row.avg_participation) }}</template>
+          </el-table-column>
+          <el-table-column label="伤转率" width="82" align="center">
+            <template #default="{ row }">{{ fmt(row.avg_damage_conversion, 2) }}</template>
+          </el-table-column>
+          <el-table-column label="承伤差" width="90" align="center">
+            <template #default="{ row }">{{ fmt(row.avg_tank_conversion, 2) }}</template>
+          </el-table-column>
+          <el-table-column label="标签" min-width="210">
+            <template #default="{ row }">
+              <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                <el-tag
+                  v-for="t in playerTags(row)"
+                  :key="t"
+                  size="small"
+                  effect="plain"
+                  style="border-color: rgba(255, 209, 102, 0.45); color: #ffd166"
+                >
+                  {{ t }}
+                </el-tag>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column label="MVP" width="62" align="center">
+            <template #default="{ row }">
+              <span style="color: #ffd166">{{ row.mvp_count || 0 }}</span>
+            </template>
+          </el-table-column>
+          <template #empty><div class="empty-tip">暂无数据</div></template>
+        </el-table>
+      </div>
+    </div>
+
+    <el-drawer v-model="drawer" :title="focus ? (focus.name || focus.display_name || focus.player_id) + ' · 英雄池' : '选手详情'" size="52%">
+      <div v-if="focus && player">
+        <div class="kpi-row" style="margin-bottom: 14px">
+          <div class="kpi">
+            <div class="kpi-label">场次 / 胜率</div>
+            <div class="kpi-value" style="font-size: 17px">
+              {{ player.summary?.games || 0 }} 场 ·
+              <span :class="(player.summary?.win_rate || 0) >= 50 ? 'tag-win' : 'tag-lose'">
+                {{ fmt(player.summary?.win_rate, 1) }}%
+              </span>
+            </div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">场均综合评分</div>
+            <div class="kpi-value" style="font-size: 17px">
+              {{ fmt(player.summary?.avg_score, 1) }}
+              <span class="grade-tag" :style="{ color: gradeOf(player.summary?.avg_score).color }">
+                {{ gradeOf(player.summary?.avg_score).letter }}
+              </span>
+            </div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">MVP 次数</div>
+            <div class="kpi-value" style="font-size: 17px">{{ player.summary?.mvp_count || 0 }}</div>
+          </div>
+        </div>
+
+        <el-table :data="player.champions" size="small" border>
+          <el-table-column label="英雄" prop="champion_name" min-width="100" />
+          <el-table-column label="场次" prop="games" width="60" align="center" />
+          <el-table-column label="胜率" width="76" align="center">
+            <template #default="{ row }">{{ pct(row.win_rate) }}</template>
+          </el-table-column>
+          <el-table-column label="场均KDA" width="86" align="center">
+            <template #default="{ row }">{{ fmt(row.avg_kda, 2) }}</template>
+          </el-table-column>
+          <el-table-column label="场均伤害" width="92" align="center">
+            <template #default="{ row }">{{ kNumber(row.avg_damage) }}</template>
+          </el-table-column>
+          <el-table-column label="综合评分" width="88" align="center">
+            <template #default="{ row }">{{ fmt(row.avg_score, 1) }}</template>
+          </el-table-column>
+          <template #empty><div class="empty-tip">还没有英雄使用记录</div></template>
+        </el-table>
+        <el-button style="margin-top: 12px" size="small" @click="goPlayer">查看完整选手页 →</el-button>
+      </div>
+    </el-drawer>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { api, db, METRICS, POSITIONS, fmt, kNumber, metricDef, ui } from '../api'
+import { gradeOf } from '../scoring'
+import { playerTags } from '../playerTags'
+
+const emit = defineEmits(['navigate'])
+
+const metric = ref('avg_score')
+const order = ref('desc')
+const position = ref('')
+const season = ref('all')
+const minGames = ref(4)
+const rows = ref([])
+const seasons = ref([])
+const drawer = ref(false)
+const focus = ref(null)
+const player = ref(null)
+
+const currentMetric = computed(() => metricDef(metric.value))
+const maxValue = computed(() => {
+  const vals = rows.value.map((r) => Number(r[metric.value]) || 0)
+  return Math.max(1, ...vals)
+})
+
+function barWidth(v) {
+  const pct = Math.max(2, Math.min(100, ((Number(v) || 0) / maxValue.value) * 100))
+  return pct + '%'
+}
+
+function metricText(row) {
+  const v = row[metric.value]
+  if (v == null) return '—'
+  return `${fmt(v, currentMetric.value.digits)}${currentMetric.value.unit || ''}`
+}
+
+function pct(v) {
+  return v == null ? '—' : fmt(v, 1) + '%'
+}
+
+async function load() {
+  rows.value = await db('ranking', {
+    metric: metric.value,
+    order: order.value,
+    position: position.value || undefined,
+    season: season.value,
+    minGames: minGames.value
+  })
+}
+
+async function showPlayer(row) {
+  focus.value = row
+  player.value = await db(
+    'playerDetail',
+    row.person_id
+      ? { personId: row.person_id, season: season.value }
+      : { playerId: row.player_id, season: season.value }
+  )
+  drawer.value = true
+}
+
+function goPlayer() {
+  if (focus.value) ui.focusPlayer = focus.value.person_id ? 'P:' + focus.value.person_id : 'A:' + focus.value.player_id
+  emit('navigate', 'players')
+}
+
+async function exportRanking() {
+  const headers = [
+    '排名',
+    '选手',
+    '账号',
+    '场次',
+    '胜场',
+    '胜率%',
+    '场均击杀',
+    '场均死亡',
+    '场均助攻',
+    '场均KDA',
+    '场均伤害',
+    '场均承伤',
+    '场均经济',
+    '场均参团率%',
+    '场均伤害占比%',
+    '场均承伤占比%',
+    '场均伤转率',
+    '场均承伤差(pt)',
+    '平均评分(0-10)',
+    '评级',
+    'MVP次数',
+    '常用英雄',
+    '常用英雄胜率%',
+    '常用位置（场次）',
+    '标签'
+  ]
+  const data = rows.value.map((r, i) => [
+    i + 1,
+    r.name || r.display_name || r.player_id,
+    (r.accounts || []).join(' / '),
+    r.games,
+    r.wins,
+    r.win_rate,
+    r.avg_kills,
+    r.avg_deaths,
+    r.avg_assists,
+    r.avg_kda,
+    r.avg_damage,
+    r.avg_tank,
+    r.avg_gold,
+    r.avg_participation,
+    r.avg_damage_ratio,
+    r.avg_tank_ratio,
+    r.avg_damage_conversion,
+    r.avg_tank_conversion,
+    r.avg_score,
+    gradeOf(r.avg_score).letter,
+    r.mvp_count,
+    (r.champions || []).map((c) => `${c.champion}(${c.games}场)`).join(' / '),
+    (r.champions || []).map((c) => `${c.champion} ${c.win_rate}%`).join(' / '),
+    (r.positions || []).map((p) => `${p.position}(${p.games}场)`).join(' / '),
+    playerTags(r).join('、')
+  ])
+  const res = await api.exportCsv({ filename: `排行榜-${metric.value}-${Date.now()}.csv`, headers, rows: data })
+  if (res?.ok) ElMessage.success('已导出：' + res.path)
+}
+
+onMounted(async () => {
+  seasons.value = await db('listSeasons')
+  await load()
+})
+</script>
+
+

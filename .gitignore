@@ -1,0 +1,31 @@
+node_modules/
+dist/
+release/
+data/
+.venv/
+shots/
+战绩图/
+备份/
+*.log
+_spec.txt
+
+# 网页版运行时数据（数据库、账号、上传截图、会话密钥）
+web/data/
+web/public/
+web/.edgetmp/
+web/server.log
+web/server.err
+
+# 大体积二进制：便携 Python、OCR 识别模型（按 README 自行安装/下载）
+python-runtime/
+.venv/
+ocr/models/*.onnx
+
+# 临时脚本与临时库
+tools/_*.js
+*.db-shm
+*.db-wal
+
+# 初始数据库（含真实战绩，按 README 自行拷贝）
+web/seed/*.db
+
