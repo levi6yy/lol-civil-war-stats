@@ -26,21 +26,42 @@ function csvText(headers, rows) {
   return '\ufeff' + lines.join('\r\n')
 }
 
-async function postJson(url, body) {
-  const r = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    credentials: 'same-origin',
-    body: JSON.stringify(body ?? {})
-  })
-  let j = null
-  try {
-    j = await r.json()
-  } catch (e) {
-    throw new Error('服务端返回异常（HTTP ' + r.status + '）')
+async function postJson(url, body, { timeout = 30000, signal } = {}) {
+  const ctrl = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    ctrl.abort()
+  }, timeout)
+  const forwardAbort = () => ctrl.abort()
+  if (signal) {
+    if (signal.aborted) ctrl.abort()
+    else signal.addEventListener('abort', forwardAbort, { once: true })
   }
-  if (!r.ok || j.ok === false) throw new Error(j.error || '请求失败（' + r.status + '）')
-  return j
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(body ?? {}),
+      signal: ctrl.signal
+    })
+    let j = null
+    try {
+      j = await r.json()
+    } catch (e) {
+      throw new Error('服务端返回异常（HTTP ' + r.status + '）')
+    }
+    if (!r.ok || j.ok === false) throw new Error(j.error || '请求失败（' + r.status + '）')
+    return j
+  } catch (e) {
+    if (timedOut) throw new Error('请求超时，请检查网络后重试')
+    if (ctrl.signal.aborted || e?.name === 'AbortError') throw new Error('请求已取消')
+    throw e
+  } finally {
+    clearTimeout(timer)
+    if (signal) signal.removeEventListener('abort', forwardAbort)
+  }
 }
 
 function pickFiles(multiple = true, accept = 'image/*') {
@@ -51,24 +72,33 @@ function pickFiles(multiple = true, accept = 'image/*') {
     input.multiple = multiple
     input.style.display = 'none'
     document.body.appendChild(input)
-    input.addEventListener('change', () => {
-      const files = Array.from(input.files || [])
+
+    let settled = false
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      window.removeEventListener('focus', onWindowFocus)
       input.remove()
+    }
+    const finish = (files) => {
+      if (settled) return
+      settled = true
+      cleanup()
       resolve(files)
-    })
-    // 用户取消时不会触发 change，靠 focus 兜底
-    window.addEventListener(
-      'focus',
-      () => {
-        setTimeout(() => {
-          if (document.body.contains(input) && !input.files.length) {
-            input.remove()
-            resolve([])
-          }
-        }, 800)
-      },
-      { once: true }
-    )
+    }
+    const onChange = () => finish(Array.from(input.files || []))
+    // 新版浏览器在用户点“取消”时会派发 cancel；旧浏览器再靠 focus 兜底。
+    const onCancel = () => finish([])
+    const onWindowFocus = () => {
+      // 文件对话框关闭后 change 可能晚于 focus 一两百毫秒，给足时间再判断取消。
+      timer = setTimeout(() => {
+        if (!settled && document.body.contains(input) && !input.files.length) finish([])
+      }, 1200)
+    }
+
+    input.addEventListener('change', onChange, { once: true })
+    input.addEventListener('cancel', onCancel, { once: true })
+    window.addEventListener('focus', onWindowFocus, { once: true })
     input.click()
   })
 }
@@ -79,12 +109,17 @@ async function uploadOne(file, onProgress) {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', '/api/upload')
     xhr.withCredentials = true
+    xhr.timeout = 120000
     xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
     xhr.setRequestHeader('x-filename', encodeURIComponent(file.name || 'shot.png'))
     if (xhr.upload && typeof onProgress === 'function') {
       xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable) onProgress(Math.min(99, Math.round((ev.loaded / ev.total) * 100)))
+        if (!ev.lengthComputable) return
+        const pct = ev.total > 0 ? Math.min(100, Math.round((ev.loaded / ev.total) * 100)) : 0
+        onProgress(pct, { phase: pct >= 100 ? 'saving' : 'uploading' })
       }
+      // 字节发完就告诉界面“等服务器确认”，不要把它伪装成 99% 继续传。
+      xhr.upload.onload = () => onProgress(100, { phase: 'saving' })
     }
     xhr.onload = () => {
       try {
@@ -93,14 +128,15 @@ async function uploadOne(file, onProgress) {
           reject(new Error(j.error || `上传失败（HTTP ${xhr.status}）`))
           return
         }
-        if (typeof onProgress === 'function') onProgress(100)
+        if (typeof onProgress === 'function') onProgress(100, { phase: 'ready' })
         resolve(j.id)
       } catch (e) {
         reject(new Error('上传返回解析失败'))
       }
     }
     xhr.onerror = () => reject(new Error('上传失败，请检查网络'))
-    xhr.ontimeout = () => reject(new Error('上传超时，请重试'))
+    xhr.ontimeout = () => reject(new Error('上传超时，请检查网络后重试'))
+    xhr.onabort = () => reject(new Error('上传已取消'))
     xhr.send(file)
   })
 }
@@ -108,8 +144,9 @@ async function uploadOne(file, onProgress) {
 function installWebApi() {
   if (window.api) return
   window.api = {
+    web: true,
     async db(action, payload) {
-      const j = await postJson('/api/db/' + action, payload ?? {})
+      const j = await postJson('/api/db/' + action, payload ?? {}, { timeout: 60000 })
       return j.data
     },
     async appInfo() {
@@ -166,19 +203,30 @@ function installWebApi() {
       }
       throw new Error('剪贴板里没有图片')
     },
-    async recognize(paths) {
-      const j = await postJson('/api/ocr', { ids: paths })
+    async readClipboardFile() {
+      if (!navigator.clipboard || !navigator.clipboard.read) return null
+      const items = await navigator.clipboard.read()
+      for (const it of items) {
+        const type = (it.types || []).find((t) => t.startsWith('image/'))
+        if (!type) continue
+        const blob = await it.getType(type)
+        return new File([blob], 'clip-' + Date.now() + '.png', { type })
+      }
+      return null
+    },
+    async recognize(paths, options = {}) {
+      const j = await postJson('/api/ocr', { ids: paths }, { timeout: 240000, ...options })
       return { results: j.results }
     },
-    async parseMatch(payload) {
-      const j = await postJson('/api/parse/match', payload)
+    async parseMatch(payload, options = {}) {
+      const j = await postJson('/api/parse/match', payload, { timeout: 60000, ...options })
       return j.data
     },
-    async parseText(payload) {
-      return postJson('/api/parse/text', payload)
+    async parseText(payload, options = {}) {
+      return postJson('/api/parse/text', payload, { timeout: 60000, ...options })
     },
-    async matchAvatars(payload) {
-      return postJson('/api/avatars', payload)
+    async matchAvatars(payload, options = {}) {
+      return postJson('/api/avatars', payload, { timeout: 60000, ...options })
     },
     async exportCsv({ filename, headers, rows }) {
       const blob = new Blob([csvText(headers, rows)], { type: 'text/csv;charset=utf-8' })

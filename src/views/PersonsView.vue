@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">选手绑定</h2>
       <span class="page-desc">一个选手可以对应多个游戏账号；绑定后排行榜、选手详情、对局列表都按选手名合并统计</span>
@@ -41,7 +41,7 @@
                   <span :class="row.account_count ? 'tag-win' : 'muted'">{{ row.account_count }}</span>
                 </template>
               </el-table-column>
-              <el-table-column label="场次 / 胜率" min-width="110" align="center">
+              <el-table-column v-if="!isMobile" label="场次 / 胜率" min-width="110" align="center">
                 <template #default="{ row }">
                   <span>{{ row.games || 0 }} 场</span>
                   <span v-if="row.win_rate != null" :class="row.win_rate >= 50 ? 'tag-win' : 'tag-lose'" style="margin-left: 6px">
@@ -124,10 +124,10 @@
                   <span v-else class="muted" style="font-size: 12px">未绑定</span>
                 </template>
               </el-table-column>
-              <el-table-column label="场次" width="64" align="center">
+              <el-table-column v-if="!isMobile" label="场次" width="64" align="center">
                 <template #default="{ row }">{{ row.games || 0 }}</template>
               </el-table-column>
-              <el-table-column label="胜率" width="76" align="center">
+              <el-table-column v-if="!isMobile" label="胜率" width="76" align="center">
                 <template #default="{ row }">
                   <span v-if="row.win_rate != null" :class="row.win_rate >= 50 ? 'tag-win' : 'tag-lose'">
                     {{ fmt(row.win_rate, 1) }}%
@@ -135,7 +135,7 @@
                   <span v-else class="muted">—</span>
                 </template>
               </el-table-column>
-              <el-table-column label="场均评分" width="86" align="center">
+              <el-table-column v-if="!isMobile" label="场均评分" width="86" align="center">
                 <template #default="{ row }">
                   <span style="color: var(--gold)">{{ row.avg_score != null ? fmt(row.avg_score, 1) : '—' }}</span>
                 </template>
@@ -157,8 +157,10 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { db, fmt, ui } from '../api'
+import { useIsMobile } from '../useMobile'
 
 const emit = defineEmits(['changed'])
+const isMobile = useIsMobile()
 
 const persons = ref([])
 const accounts = ref([])

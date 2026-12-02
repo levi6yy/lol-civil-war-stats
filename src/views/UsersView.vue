@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="view-main">
     <div class="page-head">
       <div>
         <div class="page-title">用户与权限</div>
@@ -59,7 +59,7 @@
       </div>
     </div>
 
-    <el-dialog v-model="createOpen" title="新建账号" width="440px">
+    <el-dialog v-model="createOpen" title="新建账号" width="min(92vw, 440px)">
       <div style="display: flex; flex-direction: column; gap: 12px">
         <el-input v-model="form.username" placeholder="用户名（2~20 字）" />
         <el-input v-model="form.password" type="password" show-password placeholder="初始密码（至少 6 位）" />
@@ -83,7 +83,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="permOpen" :title="`分配权限 · ${permForm.username}`" width="460px">
+    <el-dialog v-model="permOpen" :title="`分配权限 · ${permForm.username}`" width="min(92vw, 460px)">
       <div style="display: flex; flex-direction: column; gap: 12px">
         <div>
           <div class="muted" style="font-size: 12px; margin-bottom: 5px">角色</div>

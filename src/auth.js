@@ -33,6 +33,7 @@ export function roleText(role = state.role) {
 }
 
 export async function refreshAuth() {
+  let timer = null
   try {
     if (window.api && window.api.authMe) {
       const r = await window.api.authMe()
@@ -43,8 +44,10 @@ export async function refreshAuth() {
       state.server = true
       return
     }
-    // 网页版
-    const r = await fetch('/api/auth/me', { credentials: 'same-origin' })
+    // 网页版：登录态接口也要有上限，网络卡住时不能让首屏一直转圈
+    const ctrl = new AbortController()
+    timer = setTimeout(() => ctrl.abort(), 12000)
+    const r = await fetch('/api/auth/me', { credentials: 'same-origin', signal: ctrl.signal })
     const j = await r.json()
     state.user = j.user
     state.role = j.role || 'guest'
@@ -52,12 +55,22 @@ export async function refreshAuth() {
     state.canRegister = !!j.can_register
     state.server = true
   } catch (e) {
+    // 网页版拿不到登录态时只能降级为游客；绝不能因为没有响应就当成桌面版总管理员。
+    if (window.api && window.api.web) {
+      state.user = null
+      state.role = 'guest'
+      state.seasons = []
+      state.canRegister = false
+      state.server = true
+      return
+    }
     // 桌面版（Electron）没有登录概念，直接当总管理员
     state.user = { username: '本机用户', role: 'super_admin', is_super: true, seasons: [] }
     state.role = 'super_admin'
     state.seasons = []
     state.server = false
   } finally {
+    if (timer) clearTimeout(timer)
     state.ready = true
   }
 }

@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">选手详情</h2>
       <span class="page-desc">两套评分模型各自一版视图：3.0 看四维口径，4.0 看九项指标</span>
@@ -21,33 +21,36 @@
             <el-input v-model="keyword" size="small" placeholder="搜索选手或账号" clearable style="margin-bottom: 10px">
               <template #prefix><el-icon><Search /></el-icon></template>
             </el-input>
-            <div class="player-list">
-              <div
-                v-for="p in filteredPlayers"
-                :key="p.group_key"
-                class="player-item"
-                :class="{ active: current === p.group_key }"
-                @click="select(p)"
-              >
-                <div class="pi-name">
-                  {{ p.name }}
-                  <span v-if="!(p.accounts || []).length" class="pi-badge">未绑定</span>
-                  <span v-else-if="p.accounts.length > 1" class="pi-badge">{{ p.accounts.length }} 账号</span>
+            <div v-loading="listLoading" element-loading-text="正在加载选手…" class="player-list">
+              <el-skeleton v-if="listLoading && !players.length" :rows="6" animated />
+              <template v-else>
+                <div
+                  v-for="p in filteredPlayers"
+                  :key="p.group_key"
+                  class="player-item"
+                  :class="{ active: current === p.group_key }"
+                  @click="select(p, true)"
+                >
+                  <div class="pi-name">
+                    {{ p.name }}
+                    <span v-if="!(p.accounts || []).length" class="pi-badge">未绑定</span>
+                    <span v-else-if="p.accounts.length > 1" class="pi-badge">{{ p.accounts.length }} 账号</span>
+                  </div>
+                  <div class="pi-sub">
+                    {{ p.games || 0 }} 场 · 胜率 {{ p.games ? fmt((p.wins / p.games) * 100, 1) : '—' }}%<template
+                      v-if="(p.accounts || []).length > 1"
+                    >
+                      · {{ p.accounts.join(' / ') }}</template
+                    >
+                  </div>
                 </div>
-                <div class="pi-sub">
-                  {{ p.games || 0 }} 场 · 胜率 {{ p.games ? fmt((p.wins / p.games) * 100, 1) : '—' }}%<template
-                    v-if="(p.accounts || []).length > 1"
-                  >
-                    · {{ p.accounts.join(' / ') }}</template
-                  >
-                </div>
-              </div>
-              <div v-if="!filteredPlayers.length" class="empty-tip">暂无选手</div>
+                <div v-if="!filteredPlayers.length" class="empty-tip">暂无选手</div>
+              </template>
             </div>
           </div>
         </el-col>
 
-        <el-col :span="17" v-loading="detailLoading && !!detail" element-loading-text="正在加载选手详情…">
+        <el-col id="player-detail" :span="17" v-loading="detailLoading && !!detail" element-loading-text="正在加载选手详情…">
           <div v-if="!detail" class="card">
             <el-skeleton v-if="detailLoading" :rows="6" animated />
             <div v-else class="empty-tip">左侧选择一名选手查看详情</div>
@@ -422,13 +425,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import { db, POSITIONS, fmt, kNumber, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
+import { useIsMobile } from '../useMobile'
 
 defineEmits(['navigate'])
+const isMobile = useIsMobile()
 
 const players = ref([])
+const listLoading = ref(false)
 const keyword = ref('')
 const current = ref('')
 const detail = ref(null)
@@ -574,9 +580,13 @@ async function fetchDetail(key) {
   }
 }
 
-async function select(row) {
+async function select(row, scrollToDetail = false) {
   current.value = typeof row === 'string' ? row : row.group_key
   await fetchDetail(current.value)
+  if (scrollToDetail && isMobile.value) {
+    await nextTick()
+    document.getElementById('player-detail')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 }
 
 async function reload() {
@@ -590,16 +600,26 @@ async function changeModel(v) {
 }
 
 onMounted(async () => {
-  modelId.value = await resolveViewModel()
-  players.value = await db('listPlayers')
-  seasons.value = await db('listSeasons')
-  const focus = ui.focusPlayer
-  ui.focusPlayer = null
-  const target =
-    focus &&
-    players.value.find((p) => p.group_key === focus || p.player_id === focus || 'P:' + p.person_id === focus)
-  if (target) select(target)
-  else if (players.value.length) select(players.value[0])
+  listLoading.value = true
+  try {
+    const [model, list, seasonList] = await Promise.all([
+      resolveViewModel(),
+      db('listPlayers'),
+      db('listSeasons')
+    ])
+    modelId.value = model
+    players.value = list || []
+    seasons.value = seasonList || []
+    const focus = ui.focusPlayer
+    ui.focusPlayer = null
+    const target =
+      focus &&
+      players.value.find((p) => p.group_key === focus || p.player_id === focus || 'P:' + p.person_id === focus)
+    if (target) await select(target)
+    else if (players.value.length) await select(players.value[0])
+  } finally {
+    listLoading.value = false
+  }
 })
 </script>
 
@@ -607,6 +627,11 @@ onMounted(async () => {
 .player-list {
   max-height: 620px;
   overflow: auto;
+}
+@media (max-width: 900px) {
+  .player-list {
+    max-height: 34vh;
+  }
 }
 .player-item {
   padding: 8px 10px;

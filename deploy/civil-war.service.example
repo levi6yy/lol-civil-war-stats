@@ -1,0 +1,23 @@
+# /etc/systemd/system/civil-war.service
+# 先创建运行用户：useradd --system --home /opt/civil-war --shell /usr/sbin/nologin civilwar
+[Unit]
+Description=内战助手 Web
+After=network.target
+
+[Service]
+Type=simple
+User=civilwar
+Group=civilwar
+WorkingDirectory=/opt/civil-war
+Environment=NODE_ENV=production
+Environment=PORT=8080
+Environment=DATA_DIR=/opt/civil-war/web/data
+Environment=OCR_PYTHON=/opt/civil-war/.venv/bin/python3
+ExecStart=/usr/bin/node web/server.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

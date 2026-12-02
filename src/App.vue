@@ -1,6 +1,7 @@
 <template>
   <div class="app-shell">
-    <aside class="sidebar">
+    <div v-if="sidebarOpen" class="sidebar-mask" @click="sidebarOpen = false"></div>
+    <aside class="sidebar" :class="{ open: sidebarOpen }">
       <div class="brand">
         <div class="brand-mark">内战</div>
         <div>
@@ -14,7 +15,7 @@
         :key="item.key"
         class="nav-item"
         :class="{ active: view === item.key }"
-        @click="view = item.key"
+        @click="go(item.key)"
       >
         <el-icon><component :is="item.icon" /></el-icon>
         <span>{{ item.label }}</span>
@@ -38,6 +39,29 @@
     </aside>
 
     <main class="main">
+      <header class="mobile-topbar">
+        <el-button text circle aria-label="打开菜单" @click="sidebarOpen = true">
+          <el-icon :size="20"><Menu /></el-icon>
+        </el-button>
+        <span class="mobile-title">内战战绩统计</span>
+        <span style="flex: 1"></span>
+        <el-button v-if="!auth.user" size="small" type="primary" plain @click="openLogin">登录</el-button>
+      </header>
+
+      <div v-if="booting" class="boot-screen">
+        <div class="boot-brand">
+          <div class="brand-mark">内战</div>
+          <div>
+            <div class="brand-title">内战战绩统计</div>
+            <div class="brand-sub">正在连接服务器…</div>
+          </div>
+        </div>
+        <div class="boot-panel">
+          <div class="boot-line boot-line-title"></div>
+          <div class="boot-line boot-line-sub"></div>
+          <el-skeleton :rows="5" animated />
+        </div>
+      </div>
       <!-- 数据管理页保留组件状态：切到别的标签再回来，未保存的滑杆/输入不会被重置 -->
       <keep-alive :include="['DataView']">
         <component :is="currentView" @navigate="go" @changed="refreshCounts" />
@@ -45,7 +69,7 @@
     </main>
 
     <!-- 登录 / 注册 -->
-    <el-dialog v-model="loginOpen" :title="tab === 'login' ? '登录' : '注册账号'" width="380px" append-to-body>
+    <el-dialog v-model="loginOpen" :title="tab === 'login' ? '登录' : '注册账号'" width="min(92vw, 380px)" append-to-body>
       <el-tabs v-model="tab" v-if="auth.canRegister">
         <el-tab-pane label="登录" name="login" />
         <el-tab-pane label="注册" name="register" />
@@ -65,7 +89,7 @@
     </el-dialog>
 
     <!-- 账号信息 -->
-    <el-dialog v-model="accountOpen" title="账号" width="380px" append-to-body>
+    <el-dialog v-model="accountOpen" title="账号" width="min(92vw, 380px)" append-to-body>
       <div v-if="auth.user" style="display: flex; flex-direction: column; gap: 10px">
         <div>用户名：<b>{{ auth.user.username }}</b></div>
         <div>角色：{{ roleLabel }}</div>
@@ -97,6 +121,8 @@ import { db } from './api'
 import { auth, refreshAuth, login, register, logout, changePassword, isAdmin, isSuper, roleText } from './auth'
 
 const view = ref('matches')
+const booting = ref(true)
+const sidebarOpen = ref(false)
 const dataDir = ref('')
 const matchCount = ref(0)
 const playerCount = ref(0)
@@ -149,6 +175,7 @@ watch(
 
 function go(key) {
   view.value = key
+  sidebarOpen.value = false
 }
 
 function openLogin() {
@@ -220,13 +247,16 @@ async function refreshCounts() {
 provide('refreshCounts', refreshCounts)
 
 onMounted(async () => {
-  await refreshAuth()
-  try {
-    const info = await window.api.appInfo()
-    dataDir.value = info.dataDir
-  } catch (e) {
-    /* ignore */
-  }
-  await afterAuthChange()
+  // 登录态和版本信息决定首屏能不能用；计数属于装饰信息，放后台加载，不拖住首屏。
+  await Promise.allSettled([
+    refreshAuth(),
+    window.api?.appInfo?.()
+      .then((info) => {
+        dataDir.value = info.dataDir || ''
+      })
+      .catch(() => {})
+  ])
+  booting.value = false
+  refreshCounts()
 })
 </script>

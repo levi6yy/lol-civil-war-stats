@@ -1,0 +1,66 @@
+# 内战助手 · Nginx 反向代理（HTTP / 先用公网 IP 访问）
+# 放置到 /etc/nginx/conf.d/civil-war.conf 后执行：nginx -t && systemctl reload nginx
+# 注意：把 /opt/civil-war 换成服务器上的实际项目目录。
+
+upstream civilwar_backend {
+    server 127.0.0.1:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name _;
+
+    root /opt/civil-war/web/public;
+    index index.html;
+    client_max_body_size 32m;
+    client_body_timeout 300s;
+
+    # 静态资源由 Nginx 直接发，API 才回源 Node
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_types text/plain text/css application/json application/javascript text/javascript application/xml image/svg+xml;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header X-Frame-Options SAMEORIGIN always;
+    add_header Referrer-Policy same-origin always;
+
+    # 带 hash 的前端资源，长缓存
+    location /assets/ {
+        try_files $uri =404;
+        expires 1y;
+        access_log off;
+    }
+
+    location = /index.html {
+        expires -1;
+    }
+
+    # 上传、OCR、数据库接口
+    location /api/ {
+        proxy_pass http://civilwar_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # 让 Nginx 负责 gzip，Node 不再同步 gzipSync 大响应
+        proxy_set_header Accept-Encoding "";
+
+        # 上传大图时边收边转给 Node，不在 Nginx 落临时文件
+        proxy_request_buffering off;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # SPA 路由回退
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

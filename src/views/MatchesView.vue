@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">对局列表</h2>
       <span class="page-desc">全部历史对局，支持按赛季、选手、关键词筛选并查看单局明细</span>
@@ -14,15 +14,15 @@
             size="small"
             style="width: 220px"
             clearable
-            @change="load"
+            @input="scheduleLoad"
           >
             <template #prefix><el-icon><Search /></el-icon></template>
           </el-input>
-          <el-select v-model="filters.season" size="small" style="width: 140px" @change="load">
+          <el-select v-model="filters.season" size="small" style="width: 140px" @change="scheduleLoad">
             <el-option label="全部赛季" value="all" />
             <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
           </el-select>
-          <el-select v-model="filters.position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="load">
+          <el-select v-model="filters.position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="scheduleLoad">
             <el-option v-for="p in POSITIONS" :key="p" :label="p" :value="p" />
           </el-select>
           <el-select
@@ -32,7 +32,7 @@
             clearable
             filterable
             placeholder="全部英雄"
-            @change="load"
+            @change="scheduleLoad"
           >
             <el-option v-for="c in champions" :key="c.champion_name" :label="c.champion_name" :value="c.champion_name" />
           </el-select>
@@ -42,7 +42,16 @@
           <el-button v-if="isAdmin" size="small" @click="exportList">导出列表</el-button>
         </div>
 
-        <el-table :data="rows" size="small" border style="width: 100%" @row-dblclick="openDetail">
+        <el-table
+          v-if="!isMobile"
+          v-loading="loading"
+          element-loading-text="正在加载对局…"
+          :data="rows"
+          size="small"
+          border
+          style="width: 100%"
+          @row-dblclick="openDetail"
+        >
           <el-table-column label="#" type="index" width="48" />
           <el-table-column label="对局时间" width="150">
             <template #default="{ row }">
@@ -119,13 +128,70 @@
               <el-button v-if="canManageSeason(row.season)" size="small" text type="danger" @click="remove(row)">删除</el-button>
             </template>
           </el-table-column>
-          <template #empty><div class="empty-tip">还没有对局数据，先去「对局录入」上传截图吧</div></template>
+          <template #empty>
+            <div v-if="loading" class="empty-tip">正在加载对局…</div>
+            <div v-else-if="loadError" class="empty-tip">
+              {{ loadError }}
+              <el-button text type="primary" size="small" @click="load">重试</el-button>
+            </div>
+            <div v-else class="empty-tip">还没有对局数据，先去「对局录入」上传截图吧</div>
+          </template>
         </el-table>
+
+        <div v-else v-loading="loading" element-loading-text="正在加载对局…" class="mobile-card-list">
+          <div v-if="!rows.length" class="empty-tip">
+            <template v-if="loadError">
+              {{ loadError }}
+              <el-button text type="primary" size="small" @click="load">重试</el-button>
+            </template>
+            <template v-else-if="!loading">还没有对局数据，先去「对局录入」上传截图吧</template>
+          </div>
+          <div v-for="(row, idx) in rows" :key="row.match_id" class="m-match-card" @click="openDetail(row)">
+            <div class="m-match-top">
+              <span class="m-match-index">#{{ idx + 1 }}</span>
+              <b class="m-match-time">{{ row.match_time || '—' }}</b>
+              <span class="m-match-score">
+                <i class="tag-lose">{{ row.team_red_kills }}</i> : <i class="tag-win">{{ row.team_blue_kills }}</i>
+              </span>
+            </div>
+            <div class="m-match-meta">
+              <span>{{ row.duration ? row.duration + ' 分' : '—' }}</span>
+              <span>{{ row.season || 'default' }}</span>
+              <span v-if="avgScore(row) != null">
+                平均 {{ fmt(avgScore(row), 1) }}
+                <em class="grade-tag" :style="{ color: gradeOf(avgScore(row)).color }">{{ gradeOf(avgScore(row)).letter }}</em>
+              </span>
+            </div>
+            <div class="m-match-players">
+              <span
+                v-for="d in row.details || []"
+                :key="d.detail_id || d.player_id"
+                class="m-player-chip"
+                :class="d.is_win ? 'win' : 'lose'"
+              >
+                {{ d.name || d.display_name || d.player_id }}
+                <em v-if="d.champion_name">{{ d.champion_name }}</em>
+              </span>
+            </div>
+            <div class="m-match-foot">
+              <span class="muted">点击查看详情</span>
+              <span style="flex: 1"></span>
+              <el-button size="small" text type="primary" @click.stop="openDetail(row)">详情 →</el-button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <el-drawer v-model="drawer" title="对局详情" size="62%">
-      <div v-if="detail">
+    <el-drawer v-model="drawer" title="对局详情" :size="isMobile ? '94%' : '62%'">
+      <div v-if="detailLoading" class="drawer-loading">
+        <el-skeleton :rows="8" animated />
+      </div>
+      <div v-else-if="detailError" class="empty-tip">
+        {{ detailError }}
+        <el-button text type="primary" size="small" @click="retryDetail">重试</el-button>
+      </div>
+      <div v-else-if="detail">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
           <span class="muted" style="font-size: 12px">识别有误可直接改：英雄、位置、战绩、经济、承伤、插眼、胜负，保存后本局评分与排名自动重算</span>
           <span style="flex: 1"></span>
@@ -263,7 +329,7 @@
       </div>
     </el-drawer>
 
-    <el-dialog v-model="editOpen" title="编辑对局" width="1180px" top="5vh" destroy-on-close>
+    <el-dialog v-model="editOpen" title="编辑对局" width="min(1180px, 94vw)" top="5vh" destroy-on-close>
       <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px">
         <div>
           <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">对局时间</div>
@@ -370,20 +436,30 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, POSITIONS, fmt, kNumber, parseTags } from '../api'
 import { isAdmin, isSuper, canManageSeason, refreshAuth } from '../auth'
 import { gradeOf } from '../scoring'
+import { useIsMobile } from '../useMobile'
 
 const emit = defineEmits(['changed'])
+const isMobile = useIsMobile()
 
 const rows = ref([])
+const loading = ref(false)
+const loadError = ref('')
+let loadSeq = 0
+let loadTimer = null
 const seasons = ref([])
 const champions = ref([])
 const filters = reactive({ keyword: '', season: 'all', position: '', champion: '' })
 const drawer = ref(false)
 const detail = ref(null)
+const detailLoading = ref(false)
+const detailError = ref('')
+let detailSeq = 0
+let detailRow = null
 const baseShot = ref(null)
 const advShot = ref(null)
 const seasonOptionsForEdit = computed(() => (seasons.value || []).filter((s) => canManageSeason(s.name)))
@@ -451,27 +527,70 @@ async function createSeason() {
 }
 
 async function load() {
-  const res = await db('listMatches', {
-    keyword: filters.keyword || undefined,
-    season: filters.season,
-    position: filters.position || undefined,
-    champion: filters.champion || undefined,
-    limit: 1000
-  })
-  rows.value = res.rows
+  const seq = ++loadSeq
+  loading.value = true
+  loadError.value = ''
+  try {
+    const res = await db('listMatches', {
+      keyword: filters.keyword || undefined,
+      season: filters.season,
+      position: filters.position || undefined,
+      champion: filters.champion || undefined,
+      limit: 1000
+    })
+    if (seq !== loadSeq) return
+    rows.value = res.rows || []
+  } catch (e) {
+    if (seq !== loadSeq) return
+    loadError.value = '加载失败：' + String(e.message || e).slice(0, 160)
+    rows.value = []
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function scheduleLoad() {
+  if (loadTimer) clearTimeout(loadTimer)
+  loadTimer = setTimeout(() => {
+    loadTimer = null
+    load()
+  }, 280)
 }
 
 async function openDetail(row) {
-  const d = await db('getMatch', row.match_id || row)
-  if (!d) return
-  detail.value = d
+  detailRow = row
+  detailSeq += 1
+  const seq = detailSeq
+  detail.value = null
+  detailError.value = ''
+  detailLoading.value = true
   drawer.value = true
-  baseShot.value = d.match.screenshot_base_path
-    ? await api.readImageDataUrl(d.match.screenshot_base_path)
-    : null
-  advShot.value = d.match.screenshot_advanced_path
-    ? await api.readImageDataUrl(d.match.screenshot_advanced_path)
-    : null
+  baseShot.value = null
+  advShot.value = null
+  try {
+    const d = await db('getMatch', row.match_id || row)
+    if (seq !== detailSeq) return
+    if (!d) {
+      detailError.value = '这局数据不存在，可能已被删除'
+      return
+    }
+    detail.value = d
+    const [base, adv] = await Promise.all([
+      d.match.screenshot_base_path ? api.readImageDataUrl(d.match.screenshot_base_path) : Promise.resolve(null),
+      d.match.screenshot_advanced_path ? api.readImageDataUrl(d.match.screenshot_advanced_path) : Promise.resolve(null)
+    ])
+    if (seq !== detailSeq) return
+    baseShot.value = base
+    advShot.value = adv
+  } catch (e) {
+    if (seq === detailSeq) detailError.value = '加载失败：' + String(e.message || e).slice(0, 160)
+  } finally {
+    if (seq === detailSeq) detailLoading.value = false
+  }
+}
+
+function retryDetail() {
+  if (detailRow) openDetail(detailRow)
 }
 
 const editOpen = ref(false)
@@ -633,8 +752,20 @@ async function exportList() {
 }
 
 onMounted(async () => {
-  seasons.value = await db('listSeasons')
-  champions.value = await db('listChampions')
-  await load()
+  await Promise.allSettled([
+    db('listSeasons').then((v) => {
+      seasons.value = v || []
+    }),
+    db('listChampions').then((v) => {
+      champions.value = v || []
+    }),
+    load()
+  ])
+})
+
+onUnmounted(() => {
+  if (loadTimer) clearTimeout(loadTimer)
+  loadSeq += 1
+  detailSeq += 1
 })
 </script>

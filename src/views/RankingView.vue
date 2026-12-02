@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">综合排行榜</h2>
       <span class="page-desc">按任意指标排序，可按位置与赛季筛选，点击选手查看英雄池</span>
@@ -15,27 +15,30 @@
     <div class="page-body">
       <div class="card">
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; align-items: center">
-          <el-select v-model="metric" size="small" style="width: 176px" @change="load">
+          <el-select v-model="metric" size="small" style="width: 176px" @change="scheduleLoad">
             <el-option v-for="m in metricOptions" :key="m.key" :label="m.label" :value="m.key" />
           </el-select>
-          <el-radio-group v-model="order" size="small" @change="load">
+          <el-radio-group v-model="order" size="small" @change="scheduleLoad">
             <el-radio-button label="desc">从高到低</el-radio-button>
             <el-radio-button label="asc">从低到高</el-radio-button>
           </el-radio-group>
-          <el-select v-model="position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="load">
+          <el-select v-model="position" size="small" style="width: 120px" clearable placeholder="全部位置" @change="scheduleLoad">
             <el-option v-for="p in POSITIONS" :key="p" :label="p" :value="p" />
           </el-select>
-          <el-select v-model="season" size="small" style="width: 130px" @change="load">
+          <el-select v-model="season" size="small" style="width: 130px" @change="scheduleLoad">
             <el-option label="全部赛季" value="all" />
             <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
           </el-select>
-          <el-input-number v-model="minGames" :min="1" :max="50" size="small" style="width: 110px" @change="load" />
+          <el-input-number v-model="minGames" :min="1" :max="50" size="small" style="width: 110px" @change="scheduleLoad" />
           <span class="muted" style="font-size: 12px">最少场次（默认 {{ defaultMinGames }}，避免场次太少的样本占前排）</span>
           <span style="flex: 1"></span>
           <el-button size="small" @click="exportRanking">导出排行榜</el-button>
         </div>
 
         <el-table
+          v-if="!isMobile"
+          v-loading="loading"
+          element-loading-text="正在计算排行榜…"
           :data="rows"
           size="small"
           border
@@ -227,13 +230,56 @@
               <span style="color: #ffd166">{{ row.mvp_count || 0 }}</span>
             </template>
           </el-table-column>
-          <template #empty><div class="empty-tip">暂无数据</div></template>
+          <template #empty>
+            <div v-if="loading" class="empty-tip">正在计算排行榜…</div>
+            <div v-else-if="loadError" class="empty-tip">
+              {{ loadError }}
+              <el-button text type="primary" size="small" @click="load">重试</el-button>
+            </div>
+            <div v-else class="empty-tip">暂无数据</div>
+          </template>
         </el-table>
+
+        <div v-else v-loading="loading" element-loading-text="正在计算排行榜…" class="mobile-card-list">
+          <div v-if="!rows.length" class="empty-tip">
+            <template v-if="loadError">
+              {{ loadError }}
+              <el-button text type="primary" size="small" @click="load">重试</el-button>
+            </template>
+            <template v-else-if="!loading">暂无数据</template>
+          </div>
+          <div v-for="(row, idx) in rows" :key="row.person_id || row.player_id" class="m-rank-card" @click="showPlayer(row)">
+            <div class="m-rank-no">{{ idx + 1 }}</div>
+            <div class="m-rank-main">
+              <div>
+                <span class="m-rank-name">{{ row.name || row.display_name || row.player_id }}</span>
+                <span class="m-rank-value">{{ metricText(row) }}</span>
+              </div>
+              <div class="m-rank-meta">
+                <span>{{ row.games || 0 }} 场 · {{ pct(row.win_rate) }}</span>
+                <span v-if="row.main_position">{{ row.main_position }}</span>
+                <span>评级 {{ gradeOf(row.avg_score).letter }}</span>
+              </div>
+              <div v-if="(row.champions || []).length" class="m-rank-champs">
+                <span v-for="c in row.champions.slice(0, 3)" :key="c.champion" class="m-rank-champ">
+                  {{ c.champion }} · {{ c.games }} 场
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
-    <el-drawer v-model="drawer" :title="focus ? (focus.name || focus.display_name || focus.player_id) + ' · 英雄池' : '选手详情'" size="52%">
-      <div v-if="focus && player">
+    <el-drawer v-model="drawer" :title="focus ? (focus.name || focus.display_name || focus.player_id) + ' · 英雄池' : '选手详情'" :size="isMobile ? '94%' : '52%'">
+      <div v-if="playerLoading" class="drawer-loading">
+        <el-skeleton :rows="7" animated />
+      </div>
+      <div v-else-if="playerError" class="empty-tip">
+        {{ playerError }}
+        <el-button v-if="focus" text type="primary" size="small" @click="showPlayer(focus)">重试</el-button>
+      </div>
+      <div v-else-if="focus && player">
         <div class="kpi-row" style="margin-bottom: 14px">
           <div class="kpi">
             <div class="kpi-label">场次 / 胜率</div>
@@ -293,13 +339,15 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, db, METRICS, POSITIONS, V4_METRICS, fmt, kNumber, metricDef, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
 import { playerTags } from '../playerTags'
+import { useIsMobile } from '../useMobile'
 
 const emit = defineEmits(['navigate'])
+const isMobile = useIsMobile()
 
 const metric = ref('avg_score')
 const order = ref('desc')
@@ -309,10 +357,17 @@ const minGames = ref(6)
 // 管理员设置的默认值，仅用于文案提示；用户在页面上的临时调整不影响它
 const defaultMinGames = ref(6)
 const rows = ref([])
+const loading = ref(false)
+const loadError = ref('')
+let loadSeq = 0
+let loadTimer = null
 const seasons = ref([])
 const drawer = ref(false)
 const focus = ref(null)
 const player = ref(null)
+const playerLoading = ref(false)
+const playerError = ref('')
+let playerSeq = 0
 
 const currentMetric = computed(() => metricDef(metric.value))
 const hasRankScore = computed(() => rows.value.some((r) => r.rank_score != null))
@@ -359,14 +414,35 @@ function accountText(row) {
 }
 
 async function load() {
-  rows.value = await db('ranking', {
-    metric: metric.value,
-    order: order.value,
-    position: position.value || undefined,
-    season: season.value,
-    minGames: minGames.value,
-    model: modelId.value
-  })
+  const seq = ++loadSeq
+  loading.value = true
+  loadError.value = ''
+  try {
+    const data = await db('ranking', {
+      metric: metric.value,
+      order: order.value,
+      position: position.value || undefined,
+      season: season.value,
+      minGames: minGames.value,
+      model: modelId.value
+    })
+    if (seq !== loadSeq) return
+    rows.value = data || []
+  } catch (e) {
+    if (seq !== loadSeq) return
+    loadError.value = '加载失败：' + String(e.message || e).slice(0, 160)
+    rows.value = []
+  } finally {
+    if (seq === loadSeq) loading.value = false
+  }
+}
+
+function scheduleLoad() {
+  if (loadTimer) clearTimeout(loadTimer)
+  loadTimer = setTimeout(() => {
+    loadTimer = null
+    load()
+  }, 280)
 }
 
 async function changeModel(v) {
@@ -379,13 +455,25 @@ async function changeModel(v) {
 
 async function showPlayer(row) {
   focus.value = row
-  player.value = await db(
-    'playerDetail',
-    row.person_id
-      ? { personId: row.person_id, season: season.value, model: modelId.value }
-      : { playerId: row.player_id, season: season.value, model: modelId.value }
-  )
+  const seq = ++playerSeq
+  player.value = null
+  playerError.value = ''
+  playerLoading.value = true
   drawer.value = true
+  try {
+    const data = await db(
+      'playerDetail',
+      row.person_id
+        ? { personId: row.person_id, season: season.value, model: modelId.value }
+        : { playerId: row.player_id, season: season.value, model: modelId.value }
+    )
+    if (seq !== playerSeq) return
+    player.value = data
+  } catch (e) {
+    if (seq === playerSeq) playerError.value = '加载失败：' + String(e.message || e).slice(0, 160)
+  } finally {
+    if (seq === playerSeq) playerLoading.value = false
+  }
 }
 
 function goPlayer() {
@@ -480,6 +568,12 @@ onMounted(async () => {
   // 访客自己选过的模型优先，没选过跟随管理员默认
   modelId.value = await resolveViewModel()
   await load()
+})
+
+onUnmounted(() => {
+  if (loadTimer) clearTimeout(loadTimer)
+  loadSeq += 1
+  playerSeq += 1
 })
 </script>
 

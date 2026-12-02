@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">对局录入</h2>
       <span class="page-desc"
@@ -13,6 +13,22 @@
         <span class="up-spin"></span>
         <span>「{{ slotLabel(uploadSlot) }}」{{ upText(uploadSlot) }}</span>
       </div>
+      <el-alert
+        v-if="savedMatch"
+        class="saved-alert"
+        type="success"
+        :closable="false"
+        show-icon
+        :title="`已入库第 ${savedMatch.total ?? savedMatch.id} 局（记录 #${savedMatch.id}）`"
+      >
+        <template #default>
+          <div class="saved-actions">
+            <span>可以直接继续上传下一局。</span>
+            <el-button size="small" type="primary" plain @click="savedMatch = null">继续录入</el-button>
+            <el-button size="small" @click="goMatches">查看对局列表</el-button>
+          </div>
+        </template>
+      </el-alert>
       <!-- 上传区 / 文字录入区 -->
       <div class="card">
         <div class="card-title">
@@ -39,11 +55,15 @@
                 @dragleave="overSlot = ''"
                 @drop.prevent="onDrop($event, 'base')"
               >
-                <div v-if="uploadPct.base !== null" class="up-mask">
+                <div v-if="isSlotBusy('base')" class="up-mask">
                   <div class="up-text">{{ upText('base') }}</div>
                   <div class="up-bar">
-                    <i :style="{ width: (uploadPct.base > 0 ? uploadPct.base : 8) + '%' }"></i>
+                    <i :style="{ width: (uploadState.base.pct > 0 ? uploadState.base.pct : 8) + '%' }"></i>
                   </div>
+                  <div class="up-sub">图片不会重复下载，预览已在本机生成</div>
+                </div>
+                <div v-else-if="uploadState.base && uploadState.base.phase === 'error'" class="up-error">
+                  {{ uploadState.base.error || '上传失败，点此重试' }}
                 </div>
                 <template v-if="baseImg">
                   <div class="dz-cover">
@@ -71,11 +91,15 @@
                 @dragleave="overSlot = ''"
                 @drop.prevent="onDrop($event, 'adv')"
               >
-                <div v-if="uploadPct.adv !== null" class="up-mask">
+                <div v-if="isSlotBusy('adv')" class="up-mask">
                   <div class="up-text">{{ upText('adv') }}</div>
                   <div class="up-bar">
-                    <i :style="{ width: (uploadPct.adv > 0 ? uploadPct.adv : 8) + '%' }"></i>
+                    <i :style="{ width: (uploadState.adv.pct > 0 ? uploadState.adv.pct : 8) + '%' }"></i>
                   </div>
+                  <div class="up-sub">图片不会重复下载，预览已在本机生成</div>
+                </div>
+                <div v-else-if="uploadState.adv && uploadState.adv.phase === 'error'" class="up-error">
+                  {{ uploadState.adv.error || '上传失败，点此重试' }}
                 </div>
                 <template v-if="advImg">
                   <div class="dz-cover">
@@ -96,16 +120,36 @@
             </el-col>
           </el-row>
 
-          <div style="display: flex; gap: 10px; align-items: center; margin-top: 14px">
-            <el-button type="primary" :loading="recognizing" :disabled="!baseImg" @click="recognize">
+          <div style="display: flex; gap: 10px; align-items: center; margin-top: 14px; flex-wrap: wrap">
+            <el-button type="primary" :loading="recognizing" :disabled="!baseImg?.path" @click="recognize">
               <el-icon><MagicStick /></el-icon><span>{{ result ? '重新识别' : '开始识别' }}</span>
             </el-button>
+            <el-button v-if="recognizing" @click="cancelRecognize">取消识别</el-button>
             <el-button v-if="baseImg || advImg" @click="resetAll">清空</el-button>
-            <span class="muted" style="font-size: 12px">{{ progressText }}</span>
+            <span v-if="!recognizing" class="muted" style="font-size: 12px">{{ progressText }}</span>
             <span style="flex: 1"></span>
             <el-button v-if="result" text @click="showOcr = true">
               <el-icon><Document /></el-icon><span>查看原始 OCR 结果</span>
             </el-button>
+          </div>
+
+          <div v-if="recognizing" class="ocr-status">
+            <div class="ocr-steps">
+              <span
+                v-for="(step, i) in OCR_STEPS"
+                :key="step"
+                class="ocr-step"
+                :class="{ done: i < ocrStep, active: i === ocrStep }"
+              >
+                <i>{{ i < ocrStep ? '✓' : i + 1 }}</i>{{ step }}
+              </span>
+            </div>
+            <div class="ocr-status-line">
+              <span class="up-spin"></span>
+              <span>{{ progressText }}</span>
+              <span class="muted">已用 {{ elapsedText }}</span>
+            </div>
+            <div v-if="ocrStep === 0" class="muted ocr-tip">首次识别需要加载模型，通常会比后续慢；公网慢时请保持页面打开。</div>
           </div>
         </div>
 
@@ -211,7 +255,7 @@
             <el-button
               size="small"
               :loading="avatarBusy"
-              :disabled="!baseImg"
+              :disabled="!baseImg?.path || recognizing"
               style="margin-left: 6px"
               @click="autoFillChampions(true)"
             >
@@ -430,7 +474,7 @@
     </div>
 
     <!-- 文字格式说明 -->
-    <el-dialog v-model="showFormatHelp" title="文字录入的格式说明" width="720px" top="6vh">
+    <el-dialog v-model="showFormatHelp" title="文字录入的格式说明" width="min(92vw, 720px)" top="6vh">
       <div class="fmt-help">
         <p>整段文字由两部分组成：<b>4 行对局信息</b> + <b>1 行表头 + 10 行选手数据</b>，字段之间用竖线 <code>|</code> 分隔。</p>
         <pre>对局时间: 11-29 23:29
@@ -453,12 +497,12 @@
     </el-dialog>
 
     <!-- 大图预览 -->
-    <el-dialog v-model="zoomVisible" title="截图预览" width="80%" top="4vh">
+    <el-dialog v-model="zoomVisible" title="截图预览" width="min(96vw, 80vw)" top="4vh">
       <img v-if="zoomImg" :src="zoomImg" style="width: 100%; border-radius: 8px" />
     </el-dialog>
 
     <!-- 原始 OCR -->
-    <el-drawer v-model="showOcr" title="原始 OCR 识别结果（对照核对用）" size="46%">
+    <el-drawer v-model="showOcr" title="原始 OCR 识别结果（对照核对用）" size="min(94vw, 520px)">
       <div v-for="(ocr, idx) in ocrList" :key="idx">
         <div class="card-title">{{ idx === 0 ? '基础数据截图' : '高阶数据截图' }}</div>
         <div class="mono" style="font-size: 11.5px; line-height: 1.9">
@@ -501,6 +545,13 @@ const progressText = ref('')
 const result = ref(null)
 const rows = ref([])
 const warnings = ref([])
+const savedMatch = ref(null)
+const OCR_STEPS = ['识别文字', '解析字段', '头像认英雄', '生成预览']
+const ocrStep = ref(-1)
+const elapsedSec = ref(0)
+let ocrTimer = null
+let ocrController = null
+let previewSeq = 0
 const meta = reactive({
   match_time: '',
   duration: 25,
@@ -517,11 +568,19 @@ const suggestions = ref({})
 const personNames = ref([])
 const accountPersonMap = ref({})
 const avatarBusy = ref(false)
-// 上传进度：null=空闲，-1=不确定进度，0~100=百分比
-const uploadPct = reactive({ base: null, adv: null })
-// 正在上传的区域（用于顶部全局提示）
-const uploadSlot = computed(() => (uploadPct.base !== null ? 'base' : uploadPct.adv !== null ? 'adv' : null))
-const uploading = computed(() => !!uploadSlot.value)
+// 每个槽位一套完整状态：uploading → saving → ready / error
+// 不再只靠一个百分比，避免“上传完了但页面没反馈”和入口不一致。
+const uploadState = reactive({ base: null, adv: null })
+const busySlots = computed(() =>
+  ['base', 'adv'].filter((s) => uploadState[s] && ['uploading', 'saving'].includes(uploadState[s].phase))
+)
+const uploading = computed(() => busySlots.value.length > 0)
+const uploadSlot = computed(() => busySlots.value[0] || null)
+const elapsedText = computed(() => {
+  const s = Math.max(0, elapsedSec.value)
+  if (s < 60) return `${s} 秒`
+  return `${Math.floor(s / 60)} 分 ${String(s % 60).padStart(2, '0')} 秒`
+})
 const showOcr = ref(false)
 const ocrList = ref([])
 const zoomVisible = ref(false)
@@ -588,7 +647,37 @@ onMounted(async () => {
   document.addEventListener('paste', onPaste)
 })
 
-onUnmounted(() => document.removeEventListener('paste', onPaste))
+onUnmounted(() => {
+  document.removeEventListener('paste', onPaste)
+  stopOcrClock()
+  if (ocrController) ocrController.abort()
+  releaseSlot('base')
+  releaseSlot('adv')
+  releasePreview(zoomImg.value)
+})
+
+function isSlotBusy(slot) {
+  const s = uploadState[slot]
+  return !!s && ['uploading', 'saving'].includes(s.phase)
+}
+
+function releasePreview(url) {
+  if (url && String(url).startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(url)
+    } catch (_) {
+      /* ignore */
+    }
+  }
+}
+
+function releaseSlot(slot) {
+  const img = slot === 'base' ? baseImg.value : advImg.value
+  releasePreview(img?.dataUrl)
+  const state = uploadState[slot]
+  if (state) releasePreview(state.localUrl)
+  uploadState[slot] = null
+}
 
 function setSlotImage(slot, path, dataUrl) {
   if (slot === 'base') baseImg.value = { path, dataUrl }
@@ -597,29 +686,55 @@ function setSlotImage(slot, path, dataUrl) {
 
 const slotLabel = (slot) => (slot === 'base' ? '基础数据' : '高阶数据')
 
-// 上传状态的文字：-1 = 不确定进度，100 = 已传完正在等服务端确认
+// 上传状态的文字：不再把“已发完、等服务器”伪装成 99%
 function upText(slot) {
-  const p = uploadPct[slot]
-  if (p === null || p === undefined) return ''
-  if (p < 0) return '上传中…'
-  if (p >= 100) return '已传完，等服务器确认…'
-  return `上传中 ${p}%`
+  const s = uploadState[slot]
+  if (!s) return ''
+  if (s.phase === 'uploading') return `上传中 ${s.pct || 0}%`
+  if (s.phase === 'saving') return '已传完，服务器保存中…'
+  if (s.phase === 'error') return s.error || '上传失败'
+  return '已上传'
 }
 
-// 带进度地上传一张图到指定区域
+// 带进度地上传一张图到指定区域：先本地预览，再上传，绝不再从服务器拉一遍原图。
 async function uploadToSlot(slot, file) {
-  uploadPct[slot] = 0
+  if (!file) return
+  if (recognizing.value) {
+    ElMessage.warning('正在识别，请等本轮识别完成后再换图')
+    return
+  }
+  releaseSlot(slot)
+  const localUrl = URL.createObjectURL(file)
+  const startedAt = Date.now()
+  uploadState[slot] = { phase: 'uploading', pct: 0, localUrl, error: '' }
+  setSlotImage(slot, null, localUrl)
   try {
-    const id = await api.uploadFile(file, (p) => {
-      uploadPct[slot] = p
+    const id = await api.uploadFile(file, (p, metaInfo) => {
+      const s = uploadState[slot]
+      if (!s) return
+      s.pct = p
+      if (metaInfo?.phase === 'saving') s.phase = 'saving'
+      else if (metaInfo?.phase === 'uploading') s.phase = 'uploading'
     })
-    const dataUrl = await api.readImageDataUrl(id)
-    setSlotImage(slot, id, dataUrl)
+    const s = uploadState[slot]
+    // 上传很快时也要让进度条至少被看见一次，避免“怎么又没有进度条”。
+    const remain = 700 - (Date.now() - startedAt)
+    if (remain > 0) await new Promise((resolve) => setTimeout(resolve, remain))
+    if (!uploadState[slot]) return
+    if (s) {
+      s.phase = 'ready'
+      s.pct = 100
+      s.id = id
+    }
+    setSlotImage(slot, id, localUrl)
     ElMessage.success(`已上传到「${slotLabel(slot)}」区`)
   } catch (err) {
-    ElMessage.warning(err.message || '上传失败')
-  } finally {
-    uploadPct[slot] = null
+    const s = uploadState[slot]
+    if (s) {
+      s.phase = 'error'
+      s.error = err.message || '上传失败，点此重试'
+    }
+    ElMessage.warning(err.message || '上传失败，点此重试')
   }
 }
 
@@ -642,17 +757,33 @@ async function onPaste(e) {
     await uploadToSlot(slot, file)
     return
   }
-  uploadPct[slot] = -1
+  // 拿不到 File 的浏览器：优先直接读成 File，仍然走带进度的上传；
+  // 只有老桌面端才退回没有进度的 readClipboardImage。
+  if (api.readClipboardFile) {
+    try {
+      const f = await api.readClipboardFile()
+      if (f) {
+        await uploadToSlot(slot, f)
+        return
+      }
+    } catch (_) {
+      /* 继续走桌面兜底 */
+    }
+  }
+  uploadState[slot] = { phase: 'saving', pct: 100, localUrl: null, error: '' }
   try {
     const info = await api.readClipboardImage()
     const [dest] = await api.importImages([info.path])
     const dataUrl = await api.readImageDataUrl(dest)
     setSlotImage(slot, dest, dataUrl)
+    if (uploadState[slot]) uploadState[slot].phase = 'ready'
     ElMessage.success(`已粘贴到「${slotLabel(slot)}」区`)
   } catch (err) {
+    if (uploadState[slot]) {
+      uploadState[slot].phase = 'error'
+      uploadState[slot].error = err.message || '剪贴板读取失败'
+    }
     ElMessage.warning(err.message || '剪贴板读取失败')
-  } finally {
-    uploadPct[slot] = null
   }
 }
 
@@ -671,10 +802,22 @@ async function pick(slot) {
 }
 
 async function setImage(slot, srcPath) {
-  const [dest] = await api.importImages([srcPath])
-  const dataUrl = await api.readImageDataUrl(dest)
-  if (slot === 'base') baseImg.value = { path: dest, dataUrl }
-  else advImg.value = { path: dest, dataUrl }
+  releaseSlot(slot)
+  if (slot === 'base') baseImg.value = null
+  else advImg.value = null
+  uploadState[slot] = { phase: 'saving', pct: 100, localUrl: null, error: '' }
+  try {
+    const [dest] = await api.importImages([srcPath])
+    const dataUrl = await api.readImageDataUrl(dest)
+    setSlotImage(slot, dest, dataUrl)
+    if (uploadState[slot]) uploadState[slot].phase = 'ready'
+  } catch (err) {
+    if (uploadState[slot]) {
+      uploadState[slot].phase = 'error'
+      uploadState[slot].error = err.message || '读取图片失败'
+    }
+    throw err
+  }
 }
 
 async function onDrop(e, slot) {
@@ -698,6 +841,7 @@ async function onDrop(e, slot) {
 }
 
 function clearSlot(slot) {
+  releaseSlot(slot)
   if (slot === 'base') baseImg.value = null
   else advImg.value = null
 }
@@ -708,6 +852,8 @@ function zoom(img) {
 }
 
 function resetAll() {
+  releaseSlot('base')
+  releaseSlot('adv')
   baseImg.value = null
   advImg.value = null
   result.value = null
@@ -715,6 +861,17 @@ function resetAll() {
   warnings.value = []
   ocrList.value = []
   progressText.value = ''
+  ocrStep.value = -1
+  elapsedSec.value = 0
+  if (ocrTimer) {
+    clearInterval(ocrTimer)
+    ocrTimer = null
+  }
+}
+
+function goMatches() {
+  savedMatch.value = null
+  emit('navigate', 'matches')
 }
 
 function onChampionFilter(q) {
@@ -735,8 +892,27 @@ function championGroups(row) {
   }
 }
 
+function startOcrClock() {
+  elapsedSec.value = 0
+  if (ocrTimer) clearInterval(ocrTimer)
+  ocrTimer = setInterval(() => {
+    elapsedSec.value += 1
+  }, 1000)
+}
+
+function stopOcrClock() {
+  if (ocrTimer) {
+    clearInterval(ocrTimer)
+    ocrTimer = null
+  }
+}
+
+function cancelRecognize() {
+  if (ocrController) ocrController.abort()
+}
+
 async function recognize() {
-  if (!baseImg.value) {
+  if (!baseImg.value?.path) {
     ElMessage.warning('请先上传基础数据截图')
     return
   }
@@ -744,32 +920,51 @@ async function recognize() {
   result.value = null
   rows.value = []
   warnings.value = []
+  ocrStep.value = 0
+  startOcrClock()
+  ocrController = new AbortController()
+  const signal = ocrController.signal
   try {
-    progressText.value = '正在本地识别截图文字（首次加载模型约需数秒）…'
+    progressText.value = '正在识别截图文字（首次加载模型约需数秒）…'
     const paths = [baseImg.value.path, advImg.value?.path].filter(Boolean)
-    const ocr = await api.recognize(paths)
+    const ocr = await api.recognize(paths, { signal })
     ocrList.value = ocr.results
+    ocrStep.value = 1
     progressText.value = '正在解析字段并合并两张截图…'
-    const parsed = await api.parseMatch({
-      base: ocr.results[0],
-      advanced: ocr.results[1] || null,
-      basePath: baseImg.value.path,
-      advancedPath: advImg.value?.path
-    })
-    applyResult(parsed)
-    progressText.value = `识别完成，用时 ${ocr.results.map((r) => r.elapsed).join(' / ')} 秒`
-    progressText.value += ' · 正在按头像认英雄…'
+    const parsed = await api.parseMatch(
+      {
+        base: ocr.results[0],
+        advanced: ocr.results[1] || null,
+        basePath: baseImg.value.path,
+        advancedPath: advImg.value?.path
+      },
+      { signal }
+    )
+    await applyResult(parsed, { preview: false })
+    ocrStep.value = 2
+    progressText.value = '正在按头像识别英雄…'
     await autoFillChampions()
+    ocrStep.value = 3
+    progressText.value = '正在生成进阶指标预览…'
+    await recalcPreview()
+    ocrStep.value = 4
     progressText.value = `识别完成，用时 ${ocr.results.map((r) => r.elapsed).join(' / ')} 秒`
   } catch (e) {
-    progressText.value = ''
-    ElMessageBox.alert(String(e.message || e).slice(0, 800), '识别失败', { type: 'error' })
+    if (e?.message === '请求已取消') {
+      progressText.value = '已取消识别，可以重新开始'
+      ElMessage.info('已取消识别')
+    } else {
+      progressText.value = ''
+      ElMessageBox.alert(String(e.message || e).slice(0, 800), '识别失败', { type: 'error' })
+    }
   } finally {
     recognizing.value = false
+    stopOcrClock()
+    ocrController = null
   }
 }
 
-async function applyResult(parsed) {
+async function applyResult(parsed, { preview = true } = {}) {
   result.value = parsed
   meta.match_time = parsed.match_time || ''
   meta.duration = parsed.duration || 25
@@ -804,7 +999,7 @@ async function applyResult(parsed) {
     ]
   }
 
-  recalcPreview()
+  if (preview) await recalcPreview()
 }
 
 // 选手名的归一化键：去掉 #尾号、省略号、空格
@@ -837,7 +1032,7 @@ async function autoFillChampions(manual = false) {
     })
     if (baseImg.value && ocrList.value[0]) images.push({ path: baseImg.value.path, ocr: slim(ocrList.value[0]) })
     if (advImg.value && ocrList.value[1]) images.push({ path: advImg.value.path, ocr: slim(ocrList.value[1]) })
-    const res = await api.matchAvatars({ images })
+    const res = await api.matchAvatars({ images }, ocrController ? { signal: ocrController.signal } : {})
     if (!res || !res.images) return
 
     // name → 每张图的结果
@@ -900,6 +1095,7 @@ async function autoFillChampions(manual = false) {
       })
     }
   } catch (e) {
+    if (e?.message === '请求已取消') throw e
     if (manual) ElMessage.warning('头像识别失败：' + String(e.message || e).slice(0, 200))
   } finally {
     avatarBusy.value = false
@@ -945,6 +1141,7 @@ async function parseTextInput() {
 
 async function recalcPreview() {
   if (!rows.value.length) return
+  const seq = ++previewSeq
   const payload = rows.value.map((r) => ({
     team: r.is_win ? 'blue' : 'red',
     position: r.position || null,
@@ -957,12 +1154,19 @@ async function recalcPreview() {
     participation: r.participation,
     ward: r.ward
   }))
-  const computedRows = await db('previewMetrics', { players: payload, duration: meta.duration })
-  rows.value.forEach((r, i) => {
-    const c = computedRows[i]
-    r.pv = c
-    if (r.kills == null && c.kills != null) r.kills = c.kills
-  })
+  try {
+    const computedRows = await db('previewMetrics', { players: payload, duration: meta.duration })
+    if (seq !== previewSeq) return
+    rows.value.forEach((r, i) => {
+      const c = computedRows[i]
+      r.pv = c
+      if (r.kills == null && c.kills != null) r.kills = c.kills
+    })
+  } catch (e) {
+    if (seq === previewSeq) {
+      warnings.value = [...warnings.value, '进阶指标预览计算失败，不影响保存；可以稍后重试。']
+    }
+  }
 }
 
 const POS_ORDER = ['上单', '打野', '中单', 'ADC', '辅助']
@@ -1141,8 +1345,8 @@ async function save() {
       }
       emit('changed')
       resetAll()
+      savedMatch.value = { id: res.match_id, total }
       loadPersonMeta()
-      emit('navigate', 'matches')
     }
   } catch (e) {
     if (e !== 'cancel') ElMessageBox.alert(String(e.message || e), '入库失败', { type: 'error' })

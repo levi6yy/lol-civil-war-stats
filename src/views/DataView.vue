@@ -1,5 +1,5 @@
 <template>
-  <div class="main">
+  <div class="view-main">
     <div class="page-head">
       <h2 class="page-title">数据管理</h2>
       <span class="page-desc">CSV 导出、数据备份与恢复、赛季管理、英雄字典与评分权重</span>
@@ -322,7 +322,7 @@
       </div>
     </div>
 
-    <el-dialog v-model="addChampionDialog" title="新增英雄" width="420px">
+    <el-dialog v-model="addChampionDialog" title="新增英雄" width="min(92vw, 420px)">
       <el-form label-width="80px">
         <el-form-item label="名称"><el-input v-model="champForm.name" /></el-form-item>
         <el-form-item label="别名"><el-input v-model="champForm.alias" placeholder="如：剑魔、亚索、压缩" /></el-form-item>
