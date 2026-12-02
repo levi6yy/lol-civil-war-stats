@@ -230,6 +230,7 @@ async function init(dataDir) {
   db.run(SCHEMA)
   const { detailAdded } = ensureColumns()
   ensureDefaults()
+  syncChampionLibrary()
   save()
   // 评分体系升级（1.x 归一化 → 2.0 阈值 → 3.0 位置校准）：整库重算，只更新评分/明细列
   try {
@@ -450,6 +451,91 @@ function ensureDefaults() {
   const w = one("SELECT value FROM settings WHERE key='weights'")
   if (!w) {
     db.run('INSERT INTO settings (key, value) VALUES (?, ?)', ['weights', JSON.stringify(DEFAULT_TEMPLATES)])
+  }
+}
+
+function aliasTokens(value) {
+  const seen = new Set()
+  return String(value || '')
+    .split(/\s+/)
+    .map((token) => token.trim())
+    .filter((token) => {
+      if (!token || seen.has(token)) return false
+      seen.add(token)
+      return true
+    })
+}
+
+/**
+ * 增量同步内置英雄库。
+ * 只新增缺失英雄、补充别名；绝不修改已有 champion_name，避免历史对局失配。
+ * 对「烈娜塔」「维鲁斯」「卡牌」这类历史短名，通过别名匹配到已有记录，不重复插入。
+ */
+function syncChampionLibrary() {
+  const rows = all('SELECT champion_id, champion_name, alias FROM champions')
+  const byName = new Map()
+  const byAlias = new Map()
+  for (const row of rows) {
+    const name = String(row.champion_name || '').trim()
+    if (!name) continue
+    byName.set(name, row)
+    for (const token of aliasTokens(row.alias)) {
+      if (!byAlias.has(token)) byAlias.set(token, row)
+    }
+  }
+
+  let inserted = 0
+  let updated = 0
+  for (const [rawName, rawAlias] of championData) {
+    const name = String(rawName || '').trim()
+    if (!name) continue
+    const dataAliases = aliasTokens(rawAlias)
+    let row = byName.get(name)
+
+    if (!row) {
+      for (const token of dataAliases) {
+        const candidate = byName.get(token) || byAlias.get(token)
+        if (candidate) {
+          row = candidate
+          break
+        }
+      }
+    }
+
+    if (!row) {
+      const alias = dataAliases.join(' ')
+      run('INSERT INTO champions (champion_name, alias) VALUES (?, ?)', [name, alias])
+      row = { champion_id: lastId(), champion_name: name, alias }
+      byName.set(name, row)
+      for (const token of dataAliases) {
+        if (!byAlias.has(token)) byAlias.set(token, row)
+      }
+      inserted++
+      continue
+    }
+
+    let alias = String(row.alias || '').trim()
+    const addAlias = (token) => {
+      const value = String(token || '').trim()
+      if (value && !alias.includes(value)) {
+        alias = alias ? `${alias} ${value}` : value
+      }
+    }
+    // 内置标准名与历史库不同（如 崔斯特 / 卡牌）时，把内置标准名作为别名补入
+    if (name !== row.champion_name) addAlias(name)
+    for (const token of dataAliases) addAlias(token)
+    if (alias !== String(row.alias || '').trim()) {
+      run('UPDATE champions SET alias = ? WHERE champion_id = ?', [alias, row.champion_id])
+      row.alias = alias
+      for (const token of alias.split(/\s+/)) {
+        if (!byAlias.has(token)) byAlias.set(token, row)
+      }
+      updated++
+    }
+  }
+
+  if (inserted || updated) {
+    console.log(`英雄库同步完成：新增 ${inserted} 个英雄，补充 ${updated} 个英雄的别名`)
   }
 }
 
