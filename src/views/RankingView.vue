@@ -360,7 +360,9 @@
           <el-table-column label="综合评分" width="88" align="center">
             <template #default="{ row }">{{ fmt(row.avg_score, 1) }}</template>
           </el-table-column>
-          <template #empty><div class="empty-tip">还没有英雄使用记录</div></template>
+          <template #empty>
+            <StatePanel type="empty" title="还没有英雄使用记录" description="选手有英雄数据后会显示在这里" compact />
+          </template>
         </el-table>
         <el-button style="margin-top: 12px" size="small" @click="goPlayer">查看完整选手页 →</el-button>
       </div>

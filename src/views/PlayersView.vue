@@ -316,7 +316,9 @@
                     <span style="color: var(--gold)">{{ fmt(row.avg_score, 1) }}</span>
                   </template>
                 </el-table-column>
-                <template #empty><div class="empty-tip">还没有英雄使用记录（录入时选择英雄后会产生）</div></template>
+                <template #empty>
+                  <StatePanel type="empty" title="还没有英雄使用记录" description="录入对局并选择英雄后会产生统计" compact />
+                </template>
               </el-table>
 
               <el-table v-else :data="detail.champions" size="small" border>
@@ -350,7 +352,9 @@
                     <span style="color: var(--gold)">{{ fmt(row.avg_score, 1) }}</span>
                   </template>
                 </el-table-column>
-                <template #empty><div class="empty-tip">还没有英雄使用记录</div></template>
+                <template #empty>
+                  <StatePanel type="empty" title="还没有英雄使用记录" description="录入对局并选择英雄后会产生统计" compact />
+                </template>
               </el-table>
             </div>
 
@@ -394,7 +398,9 @@
                 <el-table-column label="本局排名" width="78" align="center">
                   <template #default="{ row }">{{ row.match_rank || '—' }}</template>
                 </el-table-column>
-                <template #empty><div class="empty-tip">暂无对局</div></template>
+                <template #empty>
+                  <StatePanel type="empty" title="暂无对局" description="该筛选条件下还没有对局记录" compact />
+                </template>
               </el-table>
 
               <el-table v-else :data="detail.history" size="small" border max-height="420">
@@ -442,7 +448,9 @@
                 <el-table-column label="本局排名" width="78" align="center">
                   <template #default="{ row }">{{ row.match_rank || '—' }}</template>
                 </el-table-column>
-                <template #empty><div class="empty-tip">暂无对局</div></template>
+                <template #empty>
+                  <StatePanel type="empty" title="暂无对局" description="该筛选条件下还没有对局记录" compact />
+                </template>
               </el-table>
             </div>
           </template>

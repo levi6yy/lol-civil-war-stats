@@ -466,10 +466,15 @@
       </div>
 
       <div v-else class="card">
-        <div class="empty-tip">
-          <el-icon style="font-size: 26px; color: var(--gold); display: block; margin-bottom: 8px"><UploadFilled /></el-icon>
-          {{ mode === 'ocr' ? '先上传并识别截图，识别结果会显示在这里进行核对与补全' : '先粘贴 AI 输出的文字并解析，结果会显示在这里进行核对与补全' }}
-        </div>
+        <StatePanel
+          type="empty"
+          :title="mode === 'ocr' ? '先上传并识别截图' : '先粘贴 AI 输出的文字并解析'"
+          :description="
+            mode === 'ocr'
+              ? '识别结果会显示在这里，用于核对与补全英雄、位置和各项数据'
+              : '解析结果会显示在这里，用于核对与补全英雄、位置和各项数据'
+          "
+        />
       </div>
     </div>
 
@@ -525,6 +530,7 @@ import { canManageSeason, isAdmin, isSuper } from '../auth'
 import { buildChampionIndex, championMatches } from '../champion-index'
 import { AI_PROMPT } from '../ai-prompt'
 import { gradeOf } from '../scoring'
+import StatePanel from '../components/StatePanel.vue'
 import championPositions from '../../electron/champion-positions.js'
 
 const emit = defineEmits(['navigate', 'changed'])
