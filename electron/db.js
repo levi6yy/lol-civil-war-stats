@@ -740,7 +740,7 @@ function saveMatch(payload) {
   }
 }
 
-function listMatches({ keyword, season, champion, player, position, limit = 200, offset = 0 } = {}) {
+function listMatches({ keyword, season, champion, player, position, limit = 200, offset = 0, summaryOnly = false } = {}) {
   const where = []
   const params = []
   let join = ''
@@ -778,12 +778,12 @@ function listMatches({ keyword, season, champion, player, position, limit = 200,
     `SELECT COUNT(DISTINCT m.match_id) AS c FROM matches m ${join} ${where.length ? 'WHERE ' + where.join(' AND ') : ''}`,
     params
   )
-  // 一次性带出所有对局的选手明细，避免逐条查询
+  // 列表页只取轻量阵容摘要；详情页再单独查完整明细
   if (rows.length) {
     const ids = rows.map((r) => r.match_id)
     const ph = ids.map(() => '?').join(',')
     const details = all(
-      `SELECT d.match_id, d.detail_id, d.player_id, p.display_name, pr.person_name,
+      `SELECT d.match_id, d.player_id, p.display_name, pr.person_name,
         d.champion_name, d.position, d.is_win, d.is_mvp, d.comprehensive_score
        FROM match_details d
        LEFT JOIN players p ON p.player_id = d.player_id
@@ -802,7 +802,26 @@ function listMatches({ keyword, season, champion, player, position, limit = 200,
       grouped[d.match_id].push(d)
     }
     rows.forEach((r) => {
-      r.details = grouped[r.match_id] || []
+      const list = grouped[r.match_id] || []
+      r.lineup = list.map((d) => ({
+        player_id: d.player_id,
+        name: d.name,
+        display_name: d.display_name,
+        champion_name: d.champion_name,
+        position: d.position,
+        is_win: d.is_win,
+        is_mvp: d.is_mvp,
+        comprehensive_score: d.comprehensive_score
+      }))
+      r.player_count = list.length
+      const scores = list
+        .map((d) => Number(d.comprehensive_score))
+        .filter((v) => Number.isFinite(v) && v > 0)
+      r.avg_score = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : null
+      const mvp = list.find((d) => d.is_mvp) || null
+      r.mvp_name = mvp ? mvp.name : null
+      r.mvp_champion = mvp ? mvp.champion_name : null
+      if (!summaryOnly) r.details = list
     })
   }
   return { rows, total: total ? total.c : 0 }

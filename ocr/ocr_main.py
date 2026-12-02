@@ -301,6 +301,16 @@ def main():
         json_out = args[i + 1]
         del args[i : i + 2]
 
+    # 预热模式：只加载 OCR 引擎，供服务端启动时调用
+    if "--warmup" in args:
+        try:
+            get_engine()
+            print(json.dumps({"ok": True, "warmup": True}, ensure_ascii=False))
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            return 2
+
     # 定点补识别模式
     if "--rects" in args:
         i = args.index("--rects")

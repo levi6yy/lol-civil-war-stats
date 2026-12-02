@@ -12,7 +12,7 @@
       </el-radio-group>
     </div>
 
-    <div class="page-body">
+    <div class="page-body" ref="pageBodyRef" @scroll="rememberScroll">
       <div class="card">
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; align-items: center">
           <el-select v-model="metric" size="small" style="width: 176px" @change="scheduleLoad">
@@ -39,7 +39,7 @@
           v-if="!isMobile"
           v-loading="loading"
           element-loading-text="正在计算排行榜…"
-          :data="rows"
+          :data="pagedRows"
           size="small"
           border
           style="width: 100%"
@@ -48,7 +48,7 @@
         >
           <el-table-column label="排名" width="64" align="center" fixed="left">
             <template #default="{ $index }">
-              <span :class="'rank-' + ($index + 1)">{{ $index + 1 }}</span>
+              <span :class="'rank-' + (rankOffset + $index + 1)">{{ rankOffset + $index + 1 }}</span>
             </template>
           </el-table-column>
           <el-table-column label="选手" min-width="196" fixed="left">
@@ -248,8 +248,8 @@
             </template>
             <template v-else-if="!loading">暂无数据</template>
           </div>
-          <div v-for="(row, idx) in rows" :key="row.person_id || row.player_id" class="m-rank-card" @click="showPlayer(row)">
-            <div class="m-rank-no">{{ idx + 1 }}</div>
+          <div v-for="(row, idx) in pagedRows" :key="row.person_id || row.player_id" class="m-rank-card" @click="showPlayer(row)">
+            <div class="m-rank-no">{{ rankOffset + idx + 1 }}</div>
             <div class="m-rank-main">
               <div>
                 <span class="m-rank-name">{{ row.name || row.display_name || row.player_id }}</span>
@@ -267,6 +267,21 @@
               </div>
             </div>
           </div>
+        </div>
+        <div class="list-pager">
+          <span class="muted">共 {{ rows.length }} 名选手</span>
+          <el-pagination
+            v-if="rows.length > rankPageSize"
+            v-model:current-page="rankPage"
+            v-model:page-size="rankPageSize"
+            :total="rows.length"
+            :page-sizes="[20, 50, 100]"
+            :layout="isMobile ? 'prev, pager, next' : 'sizes, prev, pager, next'"
+            :pager-count="isMobile ? 5 : 7"
+            :small="isMobile"
+            background
+            @size-change="changeRankPageSize"
+          />
         </div>
       </div>
     </div>
@@ -339,7 +354,8 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+defineOptions({ name: 'RankingView' })
+import { computed, inject, nextTick, onActivated, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api, db, METRICS, POSITIONS, V4_METRICS, fmt, kNumber, metricDef, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
@@ -357,8 +373,12 @@ const minGames = ref(6)
 // 管理员设置的默认值，仅用于文案提示；用户在页面上的临时调整不影响它
 const defaultMinGames = ref(6)
 const rows = ref([])
+const pageBodyRef = ref(null)
+let savedScrollTop = 0
 const loading = ref(false)
 const loadError = ref('')
+const dataVersion = inject('dataVersion', ref(0))
+let lastDataVersion = dataVersion.value
 let loadSeq = 0
 let loadTimer = null
 const seasons = ref([])
@@ -371,6 +391,11 @@ let playerSeq = 0
 
 const currentMetric = computed(() => metricDef(metric.value))
 const hasRankScore = computed(() => rows.value.some((r) => r.rank_score != null))
+// 桌面表格列多，分页后只渲染当前页，手机卡片也复用同一页数据
+const rankPage = ref(1)
+const rankPageSize = ref(20)
+const rankOffset = computed(() => (rankPage.value - 1) * rankPageSize.value)
+const pagedRows = computed(() => rows.value.slice(rankOffset.value, rankOffset.value + rankPageSize.value))
 // 当前视图的评分模型：每个访客自己选，存在 localStorage，互不影响
 const modelId = ref('default')
 const isOpt = computed(() => modelId.value === 'optimized')
@@ -413,10 +438,15 @@ function accountText(row) {
   return `${list.slice(0, 2).join(' / ')} +${list.length - 2}`
 }
 
+function changeRankPageSize() {
+  rankPage.value = 1
+}
+
 async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  lastDataVersion = dataVersion.value
   try {
     const data = await db('ranking', {
       metric: metric.value,
@@ -428,6 +458,8 @@ async function load() {
     })
     if (seq !== loadSeq) return
     rows.value = data || []
+    const maxPage = Math.max(1, Math.ceil(rows.value.length / rankPageSize.value))
+    if (rankPage.value > maxPage) rankPage.value = maxPage
   } catch (e) {
     if (seq !== loadSeq) return
     loadError.value = '加载失败：' + String(e.message || e).slice(0, 160)
@@ -570,6 +602,21 @@ onMounted(async () => {
   await load()
 })
 
+// 滚动时记录，避免 keep-alive 移出 DOM 时 scrollTop 被清零
+function rememberScroll() {
+  savedScrollTop = pageBodyRef.value?.scrollTop || 0
+}
+// keep-alive 页面重新激活时，只有数据版本变化才刷新；同时恢复滚动位置
+onActivated(async () => {
+  await nextTick()
+  if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+  if (dataVersion.value !== lastDataVersion) {
+    await load()
+    await nextTick()
+    if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+  }
+})
+
 onUnmounted(() => {
   if (loadTimer) clearTimeout(loadTimer)
   loadSeq += 1
@@ -598,5 +645,3 @@ onUnmounted(() => {
   font-size: 13px;
 }
 </style>
-
-

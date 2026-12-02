@@ -26,7 +26,7 @@ function csvText(headers, rows) {
   return '\ufeff' + lines.join('\r\n')
 }
 
-async function postJson(url, body, { timeout = 30000, signal } = {}) {
+async function postJson(url, body, { timeout = 30000, signal, headers: extraHeaders } = {}) {
   const ctrl = new AbortController()
   let timedOut = false
   const timer = setTimeout(() => {
@@ -41,7 +41,7 @@ async function postJson(url, body, { timeout = 30000, signal } = {}) {
   try {
     const r = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) },
       credentials: 'same-origin',
       body: JSON.stringify(body ?? {}),
       signal: ctrl.signal
@@ -62,6 +62,48 @@ async function postJson(url, body, { timeout = 30000, signal } = {}) {
     clearTimeout(timer)
     if (signal) signal.removeEventListener('abort', forwardAbort)
   }
+}
+
+async function getJson(url, { timeout = 15000, signal, retry = 0 } = {}) {
+  let lastError = null
+  for (let attempt = 0; attempt <= retry; attempt += 1) {
+    const ctrl = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      ctrl.abort()
+    }, timeout)
+    const forwardAbort = () => ctrl.abort()
+    if (signal) {
+      if (signal.aborted) ctrl.abort()
+      else signal.addEventListener('abort', forwardAbort, { once: true })
+    }
+    try {
+      const r = await fetch(url, { credentials: 'same-origin', signal: ctrl.signal })
+      let j = null
+      try {
+        j = await r.json()
+      } catch (e) {
+        throw new Error('服务端返回异常（HTTP ' + r.status + '）')
+      }
+      if (!r.ok || j.ok === false) {
+        const err = new Error(j.error || '请求失败（' + r.status + '）')
+        err.status = r.status
+        throw err
+      }
+      return j
+    } catch (e) {
+      lastError = timedOut ? new Error('请求超时，请检查网络后重试') : e
+      if (signal?.aborted || e?.name === 'AbortError') throw new Error('请求已取消')
+      const retryable = timedOut || !e.status || e.status >= 500
+      if (!retryable || attempt >= retry) throw lastError
+      await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)))
+    } finally {
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', forwardAbort)
+    }
+  }
+  throw lastError || new Error('请求失败')
 }
 
 function pickFiles(multiple = true, accept = 'image/*') {
@@ -151,8 +193,7 @@ function installWebApi() {
     },
     async appInfo() {
       try {
-        const r = await fetch('/api/config', { credentials: 'same-origin' })
-        const j = await r.json()
+        const j = await getJson('/api/config', { timeout: 10000 })
         return { dataDir: j.dataDir || '服务器统一存储', version: j.version, dev: false, web: true }
       } catch (e) {
         return { dataDir: '服务器统一存储', version: '', dev: false, web: true }
@@ -183,10 +224,17 @@ function installWebApi() {
       // 网页版上传时已经落到服务器，这里原样返回
       return paths || []
     },
-    async readImageDataUrl(p) {
+    async readImageDataUrl(p, { thumb = false, width = 960 } = {}) {
       if (!p) return null
       const s = String(p)
-      if (/^[a-f0-9]{24}\.(png|jpg|jpeg|webp|bmp)$/i.test(s)) return '/api/image/' + s
+      const isUpload = /^[a-f0-9]{24}\.(png|jpg|jpeg|webp|bmp)$/i.test(s)
+      if (thumb) {
+        const w = Math.max(240, Math.min(1600, Number(width) || 960))
+        if (isUpload) return `/api/thumb/image/${s}?w=${w}`
+        const name = s.split(/[\\/]/).pop()
+        return `/api/thumb/shot/${encodeURIComponent(name)}?w=${w}`
+      }
+      if (isUpload) return '/api/image/' + s
       const name = s.split(/[\\/]/).pop()
       return '/api/shot/' + encodeURIComponent(name)
     },
@@ -215,8 +263,17 @@ function installWebApi() {
       return null
     },
     async recognize(paths, options = {}) {
-      const j = await postJson('/api/ocr', { ids: paths }, { timeout: 240000, ...options })
+      const { requestId, ...rest } = options
+      const headers = requestId ? { 'x-ocr-request': String(requestId) } : undefined
+      const j = await postJson('/api/ocr', { ids: paths }, { timeout: 600000, ...rest, headers })
       return { results: j.results }
+    },
+    async ocrStatus(requestId, options = {}) {
+      const qs = requestId ? '?requestId=' + encodeURIComponent(requestId) : ''
+      return getJson('/api/ocr/status' + qs, { timeout: 10000, retry: 1, ...options })
+    },
+    async ocrCancel(requestId, options = {}) {
+      return postJson('/api/ocr/cancel', { requestId }, { timeout: 10000, ...options })
     },
     async parseMatch(payload, options = {}) {
       const j = await postJson('/api/parse/match', payload, { timeout: 60000, ...options })

@@ -5,7 +5,7 @@
       <span class="page-desc">全部历史对局，支持按赛季、选手、关键词筛选并查看单局明细</span>
     </div>
 
-    <div class="page-body">
+    <div class="page-body" ref="pageBodyRef" @scroll.passive="rememberScroll">
       <div class="card">
         <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px">
           <el-input
@@ -52,7 +52,9 @@
           style="width: 100%"
           @row-dblclick="openDetail"
         >
-          <el-table-column label="#" type="index" width="48" />
+          <el-table-column label="#" width="48">
+            <template #default="{ $index }">{{ (page - 1) * pageSize + $index + 1 }}</template>
+          </el-table-column>
           <el-table-column label="对局时间" width="150">
             <template #default="{ row }">
               <span class="mono">{{ row.match_time || '—' }}</span>
@@ -99,8 +101,8 @@
             <template #default="{ row }">
               <div style="display: flex; flex-wrap: wrap; gap: 4px">
                 <el-tag
-                  v-for="d in row.details"
-                  :key="d.detail_id"
+                  v-for="(d, di) in row.lineup || []"
+                  :key="d.player_id + '-' + di"
                   size="small"
                   :class="d.is_win ? 'team-blue' : 'team-red'"
                   effect="plain"
@@ -148,7 +150,7 @@
           </div>
           <div v-for="(row, idx) in rows" :key="row.match_id" class="m-match-card" @click="openDetail(row)">
             <div class="m-match-top">
-              <span class="m-match-index">#{{ idx + 1 }}</span>
+              <span class="m-match-index">#{{ (page - 1) * pageSize + idx + 1 }}</span>
               <b class="m-match-time">{{ row.match_time || '—' }}</b>
               <span class="m-match-score">
                 <i class="tag-lose">{{ row.team_red_kills }}</i> : <i class="tag-win">{{ row.team_blue_kills }}</i>
@@ -164,8 +166,8 @@
             </div>
             <div class="m-match-players">
               <span
-                v-for="d in row.details || []"
-                :key="d.detail_id || d.player_id"
+                v-for="(d, di) in row.lineup || []"
+                :key="d.player_id + '-' + di"
                 class="m-player-chip"
                 :class="d.is_win ? 'win' : 'lose'"
               >
@@ -179,6 +181,23 @@
               <el-button size="small" text type="primary" @click.stop="openDetail(row)">详情 →</el-button>
             </div>
           </div>
+        </div>
+
+        <div class="list-pager">
+          <span class="muted">共 {{ total }} 场 · 每页 {{ pageSize }}</span>
+          <el-pagination
+            v-if="total > pageSize"
+            :current-page="page"
+            :page-size="pageSize"
+            :page-sizes="[20, 50, 100]"
+            :total="total"
+            :layout="isMobile ? 'prev, pager, next' : 'sizes, prev, pager, next'"
+            :pager-count="isMobile ? 5 : 7"
+            :small="isMobile"
+            background
+            @current-change="changePage"
+            @size-change="changePageSize"
+          />
         </div>
       </div>
     </div>
@@ -303,25 +322,27 @@
             <el-col :span="12">
               <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">基础数据</div>
               <el-image
-                v-if="baseShot"
+                v-if="baseShot && auth.user"
                 :src="baseShot"
                 fit="contain"
                 style="width: 100%; max-height: 240px; border-radius: 8px"
                 :preview-src-list="[baseShot]"
                 preview-teleported
               />
+              <div v-else-if="!auth.user" class="muted">登录后查看截图</div>
               <div v-else class="muted">无</div>
             </el-col>
             <el-col :span="12">
               <div class="muted" style="font-size: 11.5px; margin-bottom: 6px">高阶数据</div>
               <el-image
-                v-if="advShot"
+                v-if="advShot && auth.user"
                 :src="advShot"
                 fit="contain"
                 style="width: 100%; max-height: 240px; border-radius: 8px"
                 :preview-src-list="[advShot]"
                 preview-teleported
               />
+              <div v-else-if="!auth.user" class="muted">登录后查看截图</div>
               <div v-else class="muted">无</div>
             </el-col>
           </el-row>
@@ -436,10 +457,11 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+defineOptions({ name: 'MatchesView' })
+import { computed, inject, nextTick, onActivated, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, POSITIONS, fmt, kNumber, parseTags } from '../api'
-import { isAdmin, isSuper, canManageSeason, refreshAuth } from '../auth'
+import { auth, isAdmin, isSuper, canManageSeason, refreshAuth } from '../auth'
 import { gradeOf } from '../scoring'
 import { useIsMobile } from '../useMobile'
 
@@ -447,8 +469,15 @@ const emit = defineEmits(['changed'])
 const isMobile = useIsMobile()
 
 const rows = ref([])
+const pageBodyRef = ref(null)
+let savedScrollTop = 0
 const loading = ref(false)
 const loadError = ref('')
+const page = ref(1)
+const pageSize = ref(50)
+const total = ref(0)
+const dataVersion = inject('dataVersion', ref(0))
+let lastDataVersion = dataVersion.value
 let loadSeq = 0
 let loadTimer = null
 const seasons = ref([])
@@ -470,8 +499,10 @@ function pct(v, digits = 1) {
   return `${fmt(v, digits)}%`
 }
 
-// 单场对局的平均评分（10 名选手综合评分均值），无评分返回 null
+// 单场对局的平均评分（列表摘要直接给 avg_score，详情页再按明细算）
 function avgScore(row) {
+  const direct = Number(row?.avg_score)
+  if (Number.isFinite(direct) && direct > 0) return direct
   const list = (row.details || []).map((d) => Number(d.comprehensive_score)).filter((v) => Number.isFinite(v) && v > 0)
   if (!list.length) return null
   return list.reduce((a, b) => a + b, 0) / list.length
@@ -530,15 +561,24 @@ async function load() {
   const seq = ++loadSeq
   loading.value = true
   loadError.value = ''
+  lastDataVersion = dataVersion.value
   try {
     const res = await db('listMatches', {
       keyword: filters.keyword || undefined,
       season: filters.season,
       position: filters.position || undefined,
       champion: filters.champion || undefined,
-      limit: 1000
+      limit: pageSize.value,
+      offset: (page.value - 1) * pageSize.value,
+      summaryOnly: true
     })
     if (seq !== loadSeq) return
+    total.value = Number(res.total) || 0
+    const maxPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+    if (page.value > maxPage) {
+      page.value = maxPage
+      return load()
+    }
     rows.value = res.rows || []
   } catch (e) {
     if (seq !== loadSeq) return
@@ -553,9 +593,38 @@ function scheduleLoad() {
   if (loadTimer) clearTimeout(loadTimer)
   loadTimer = setTimeout(() => {
     loadTimer = null
+    page.value = 1
     load()
   }, 280)
 }
+
+function changePage(p) {
+  if (p === page.value) return
+  page.value = p
+  load()
+}
+
+function changePageSize(size) {
+  pageSize.value = size
+  page.value = 1
+  load()
+}
+
+// 滚动时就记录位置：keep-alive 移出 DOM 时 scrollTop 会被浏览器清零，
+// 不能等到 onDeactivated 再读，否则只能保存到 0。
+function rememberScroll() {
+  savedScrollTop = pageBodyRef.value?.scrollTop || 0
+}
+// keep-alive 页面重新激活时，只有数据版本变化才刷新；滚动位置单独保存恢复
+onActivated(async () => {
+  await nextTick()
+  if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+  if (dataVersion.value !== lastDataVersion) {
+    await load()
+    await nextTick()
+    if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+  }
+})
 
 async function openDetail(row) {
   detailRow = row
@@ -576,8 +645,8 @@ async function openDetail(row) {
     }
     detail.value = d
     const [base, adv] = await Promise.all([
-      d.match.screenshot_base_path ? api.readImageDataUrl(d.match.screenshot_base_path) : Promise.resolve(null),
-      d.match.screenshot_advanced_path ? api.readImageDataUrl(d.match.screenshot_advanced_path) : Promise.resolve(null)
+      d.match.screenshot_base_path ? api.readImageDataUrl(d.match.screenshot_base_path, { thumb: true, width: 960 }) : Promise.resolve(null),
+      d.match.screenshot_advanced_path ? api.readImageDataUrl(d.match.screenshot_advanced_path, { thumb: true, width: 960 }) : Promise.resolve(null)
     ])
     if (seq !== detailSeq) return
     baseShot.value = base
@@ -743,7 +812,7 @@ async function exportList() {
     r.season,
     avgScore(r) == null ? '' : avgScore(r).toFixed(1),
     avgScore(r) == null ? '' : gradeOf(avgScore(r)).letter,
-    (r.details || [])
+    (r.lineup || [])
       .map((d) => `${d.name || d.display_name || d.player_id}${d.champion_name ? '(' + d.champion_name + ')' : ''}`)
       .join(' / ')
   ])

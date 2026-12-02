@@ -1,15 +1,52 @@
 import { createApp } from 'vue'
-import ElementPlus from 'element-plus'
+import { ElLoading } from 'element-plus'
 import 'element-plus/dist/index.css'
 import 'element-plus/theme-chalk/dark/css-vars.css'
-import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import * as ElementPlusIconsVue from '@element-plus/icons-vue'
+// 只注册模板和侧栏实际用到的图标，避免把整套图标打进首屏包
+import {
+  Avatar,
+  DataLine,
+  Document,
+  DocumentCopy,
+  Link,
+  MagicStick,
+  Menu,
+  Picture,
+  Plus,
+  Refresh,
+  Search,
+  Select,
+  SetUp,
+  Tickets,
+  Trophy,
+  UploadFilled,
+  User
+} from '@element-plus/icons-vue'
 import App from './App.vue'
 import './styles.css'
 
 const app = createApp(App)
-for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+const icons = {
+  Avatar,
+  DataLine,
+  Document,
+  DocumentCopy,
+  Link,
+  MagicStick,
+  Menu,
+  Picture,
+  Plus,
+  Refresh,
+  Search,
+  Select,
+  SetUp,
+  Tickets,
+  Trophy,
+  UploadFilled,
+  User
+}
+for (const [key, component] of Object.entries(icons)) {
   app.component(key, component)
 }
-app.use(ElementPlus, { locale: zhCn })
+app.use(ElLoading)
 app.mount('#app')

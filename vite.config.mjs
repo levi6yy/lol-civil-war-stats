@@ -1,9 +1,18 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
+import Components from 'unplugin-vue-components/vite'
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 
 export default defineConfig({
   base: './',
-  plugins: [vue()],
+  plugins: [
+    vue(),
+    // Element Plus 组件按需注册：模板里用到哪个才打进包，样式仍用整包 CSS 保证稳定
+    Components({
+      resolvers: [ElementPlusResolver({ importStyle: false })],
+      directives: true
+    })
+  ],
   server: {
     host: '127.0.0.1',
     port: 5173,

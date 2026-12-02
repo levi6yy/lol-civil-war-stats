@@ -10,7 +10,7 @@
       </el-radio-group>
     </div>
 
-    <div class="page-body">
+    <div class="page-body" ref="pageBodyRef" @scroll="rememberScroll">
       <el-row :gutter="14">
         <el-col :span="7">
           <div class="card" style="height: 100%">
@@ -21,7 +21,7 @@
             <el-input v-model="keyword" size="small" placeholder="搜索选手或账号" clearable style="margin-bottom: 10px">
               <template #prefix><el-icon><Search /></el-icon></template>
             </el-input>
-            <div v-loading="listLoading" element-loading-text="正在加载选手…" class="player-list">
+            <div v-loading="listLoading" element-loading-text="正在加载选手…" class="player-list" ref="playerListRef" @scroll="rememberListScroll">
               <el-skeleton v-if="listLoading && !players.length" :rows="6" animated />
               <template v-else>
                 <div
@@ -425,7 +425,8 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue'
+defineOptions({ name: 'PlayersView' })
+import { computed, inject, nextTick, onActivated, onMounted, ref } from 'vue'
 import { db, POSITIONS, fmt, kNumber, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
 import { useIsMobile } from '../useMobile'
@@ -434,7 +435,13 @@ defineEmits(['navigate'])
 const isMobile = useIsMobile()
 
 const players = ref([])
+const pageBodyRef = ref(null)
+const playerListRef = ref(null)
+let savedScrollTop = 0
+let savedListScrollTop = 0
 const listLoading = ref(false)
+const dataVersion = inject('dataVersion', ref(0))
+let lastDataVersion = dataVersion.value
 const keyword = ref('')
 const current = ref('')
 const detail = ref(null)
@@ -599,7 +606,44 @@ async function changeModel(v) {
   await reload()
 }
 
+async function refreshAfterChange() {
+  const [list, seasonList] = await Promise.all([db('listPlayers'), db('listSeasons')])
+  players.value = list || []
+  seasons.value = seasonList || []
+  if (current.value && !players.value.some((p) => p.group_key === current.value)) current.value = ''
+  if (current.value) {
+    detailCache.clear()
+    await reload()
+  }
+}
+
+// 滚动时记录，避免 keep-alive 移出 DOM 时 scrollTop 被清零
+function rememberScroll() {
+  savedScrollTop = pageBodyRef.value?.scrollTop || 0
+}
+function rememberListScroll() {
+  savedListScrollTop = playerListRef.value?.scrollTop || 0
+}
+// keep-alive 页面重新激活时，只有数据版本变化才刷新；同时恢复滚动位置
+onActivated(async () => {
+  await nextTick()
+  if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+  if (playerListRef.value) playerListRef.value.scrollTop = savedListScrollTop
+  if (dataVersion.value === lastDataVersion) return
+  lastDataVersion = dataVersion.value
+  listLoading.value = true
+  try {
+    await refreshAfterChange()
+    await nextTick()
+    if (pageBodyRef.value) pageBodyRef.value.scrollTop = savedScrollTop
+    if (playerListRef.value) playerListRef.value.scrollTop = savedListScrollTop
+  } finally {
+    listLoading.value = false
+  }
+})
+
 onMounted(async () => {
+  lastDataVersion = dataVersion.value
   listLoading.value = true
   try {
     const [model, list, seasonList] = await Promise.all([

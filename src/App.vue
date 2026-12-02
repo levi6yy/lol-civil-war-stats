@@ -1,4 +1,5 @@
 <template>
+  <el-config-provider :locale="zhCn">
   <div class="app-shell">
     <div v-if="sidebarOpen" class="sidebar-mask" @click="sidebarOpen = false"></div>
     <aside class="sidebar" :class="{ open: sidebarOpen }">
@@ -62,8 +63,8 @@
           <el-skeleton :rows="5" animated />
         </div>
       </div>
-      <!-- 数据管理页保留组件状态：切到别的标签再回来，未保存的滑杆/输入不会被重置 -->
-      <keep-alive :include="['DataView']">
+      <!-- 公共页缓存：保留筛选和滚动位置，数据版本变化时由各页 onActivated 刷新 -->
+      <keep-alive :include="['DataView', 'MatchesView', 'RankingView', 'PlayersView']">
         <component :is="currentView" @navigate="go" @changed="refreshCounts" />
       </keep-alive>
     </main>
@@ -105,25 +106,29 @@
       </template>
     </el-dialog>
   </div>
+  </el-config-provider>
 </template>
 
 <script setup>
-import { computed, onMounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, provide, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import ImportView from './views/ImportView.vue'
-import MatchesView from './views/MatchesView.vue'
-import RankingView from './views/RankingView.vue'
-import PlayersView from './views/PlayersView.vue'
-import PersonsView from './views/PersonsView.vue'
-import DataView from './views/DataView.vue'
-import UsersView from './views/UsersView.vue'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { db } from './api'
 import { auth, refreshAuth, login, register, logout, changePassword, isAdmin, isSuper, roleText } from './auth'
+
+// 页面按需加载：首屏只拉当前页，其余页面在切换时再载入
+const ImportView = defineAsyncComponent(() => import('./views/ImportView.vue'))
+const MatchesView = defineAsyncComponent(() => import('./views/MatchesView.vue'))
+const RankingView = defineAsyncComponent(() => import('./views/RankingView.vue'))
+const PlayersView = defineAsyncComponent(() => import('./views/PlayersView.vue'))
+const PersonsView = defineAsyncComponent(() => import('./views/PersonsView.vue'))
+const DataView = defineAsyncComponent(() => import('./views/DataView.vue'))
+const UsersView = defineAsyncComponent(() => import('./views/UsersView.vue'))
 
 const view = ref('matches')
 const booting = ref(true)
 const sidebarOpen = ref(false)
-const dataDir = ref('')
+const dataVersion = ref(0)
 const matchCount = ref(0)
 const playerCount = ref(0)
 
@@ -241,21 +246,18 @@ async function refreshCounts() {
     playerCount.value = o?.players?.c || 0
   } catch (e) {
     /* ignore */
+  } finally {
+    // 任何写操作后 refreshCounts 都会被调用；公共页据此判断是否需要重新拉数据
+    dataVersion.value += 1
   }
 }
 
 provide('refreshCounts', refreshCounts)
+provide('dataVersion', dataVersion)
 
 onMounted(async () => {
   // 登录态和版本信息决定首屏能不能用；计数属于装饰信息，放后台加载，不拖住首屏。
-  await Promise.allSettled([
-    refreshAuth(),
-    window.api?.appInfo?.()
-      .then((info) => {
-        dataDir.value = info.dataDir || ''
-      })
-      .catch(() => {})
-  ])
+  await refreshAuth()
   booting.value = false
   refreshCounts()
 })

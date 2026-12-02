@@ -21,6 +21,7 @@ const { parseScreenshot, mergeParsed, collectMissingCells, applyCellResults } = 
 const { parseText } = require('../electron/text-parser')
 
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads')
+const THUMB_DIR = path.join(DATA_DIR, 'thumbs')
 const PORT = Number(process.env.PORT || 8080)
 
 // ---------------- 基础工具 ----------------
@@ -28,23 +29,30 @@ function acceptsGzip(req) {
   return !!req && /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))
 }
 
+function sendBuffer(res, code, data, headers) {
+  if (res.writableEnded) return
+  res.writeHead(code, headers)
+  res.end(data)
+}
+
 function json(res, code, body) {
   const raw = Buffer.from(JSON.stringify(body), 'utf8')
-  // 大于 1KB 的 JSON 走 gzip，手机端拉列表/详情明显更快
+  // 大于 1KB 的 JSON 走 gzip；用异步压缩，避免大排行榜/详情阻塞事件循环
   const gz = raw.length > 1024 && acceptsGzip(res.req)
-  const data = gz ? zlib.gzipSync(raw) : raw
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
-    'Content-Length': data.length
+    'Content-Length': raw.length
   }
-  if (gz) {
+  if (!gz) return sendBuffer(res, code, raw, headers)
+  zlib.gzip(raw, (err, data) => {
+    if (err || !data) return sendBuffer(res, code, raw, headers)
     headers['Content-Encoding'] = 'gzip'
     headers['Vary'] = 'Accept-Encoding'
-  }
-  res.writeHead(code, headers)
-  res.end(data)
+    headers['Content-Length'] = data.length
+    sendBuffer(res, code, data, headers)
+  })
 }
 
 function readBody(req, limit = 32 * 1024 * 1024) {
@@ -108,15 +116,28 @@ function serveFile(res, file, cache = 'no-cache') {
   const type = mimeOf(file)
   const compressible = /^(text\/|application\/(json|javascript|xml)|image\/svg)/.test(type)
   if (compressible && stat.size > 1024 && acceptsGzip(res.req)) {
-    const gz = zlib.gzipSync(fs.readFileSync(file))
-    res.writeHead(200, {
-      'Content-Type': type,
-      'Content-Length': gz.length,
-      'Content-Encoding': 'gzip',
-      'Vary': 'Accept-Encoding',
-      'Cache-Control': cache
+    fs.readFile(file, (readErr, raw) => {
+      if (readErr) {
+        if (!res.writableEnded) res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+        return res.end('read error')
+      }
+      zlib.gzip(raw, (err, gz) => {
+        if (err) {
+          if (res.writableEnded) return
+          res.writeHead(200, { 'Content-Type': type, 'Content-Length': raw.length, 'Cache-Control': cache })
+          return res.end(raw)
+        }
+        if (res.writableEnded) return
+        res.writeHead(200, {
+          'Content-Type': type,
+          'Content-Length': gz.length,
+          'Content-Encoding': 'gzip',
+          'Vary': 'Accept-Encoding',
+          'Cache-Control': cache
+        })
+        res.end(gz)
+      })
     })
-    res.end(gz)
     return
   }
   res.writeHead(200, { 'Content-Type': type, 'Content-Length': stat.size, 'Cache-Control': cache })
@@ -140,7 +161,7 @@ function pythonPath() {
   return win ? 'python' : 'python3'
 }
 
-function runPy(script, args, timeoutMs = 180000) {
+function runPy(script, args, timeoutMs = 180000, onSpawn = null) {
   return new Promise((resolve, reject) => {
     const p = spawn(pythonPath(), [script, ...args], {
       cwd: ROOT,
@@ -148,6 +169,7 @@ function runPy(script, args, timeoutMs = 180000) {
       // 强制子进程用 UTF-8 输出，否则 Windows 默认代码页会把中文变成乱码
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
     })
+    if (onSpawn) onSpawn(p)
     let out = ''
     let err = ''
     const timer = setTimeout(() => {
@@ -177,6 +199,97 @@ function runPy(script, args, timeoutMs = 180000) {
       }
     })
   })
+}
+
+// OCR 单并发队列：8G 服务器上多个 Python/ONNX 进程同时跑会抢 CPU 和内存
+const OCR_TIMEOUT_MS = Number(process.env.OCR_TIMEOUT_MS || 180000)
+const ocrQueue = []
+let ocrRunning = null
+let ocrJobSeq = 0
+const ocrJobs = new Map()
+function ocrStatus(requestId = '') {
+  const rid = String(requestId || '')
+  const mineRunning = !!(ocrRunning && rid && ocrRunning.clientId === rid)
+  const queuedIndex = rid ? ocrQueue.findIndex((j) => j.clientId === rid) : -1
+  let ahead = null
+  if (rid) {
+    if (mineRunning) ahead = 0
+    else if (queuedIndex >= 0) ahead = queuedIndex + (ocrRunning ? 1 : 0)
+  }
+  return {
+    busy: !!ocrRunning,
+    queued: ocrQueue.length,
+    ahead,
+    mine_running: mineRunning,
+    current: ocrRunning ? { id: ocrRunning.id, files: ocrRunning.files ? ocrRunning.files.length : 0, started_at: ocrRunning.startedAt } : null
+  }
+}
+function enqueueOcr(files, { warmup = false, clientId = '' } = {}) {
+  return new Promise((resolve, reject) => {
+    const job = {
+      id: ++ocrJobSeq,
+      clientId: String(clientId || ''),
+      files,
+      warmup,
+      resolve,
+      reject,
+      enqueuedAt: Date.now(),
+      startedAt: null,
+      cancelled: false,
+      child: null
+    }
+    if (job.clientId) ocrJobs.set(job.clientId, job)
+    ocrQueue.push(job)
+    pumpOcr()
+  })
+}
+function pumpOcr() {
+  if (ocrRunning || !ocrQueue.length) return
+  const job = ocrQueue.shift()
+  ocrRunning = job
+  job.startedAt = Date.now()
+  const args = job.warmup ? ['--warmup'] : job.files
+  runPy(path.join(ROOT, 'ocr', 'ocr_main.py'), args, OCR_TIMEOUT_MS, (child) => {
+    job.child = child
+    if (job.cancelled) child.kill()
+  })
+    .then((out) => job.resolve(out))
+    .catch((e) => job.reject(e))
+    .finally(() => {
+      if (job.clientId) ocrJobs.delete(job.clientId)
+      ocrRunning = null
+      pumpOcr()
+    })
+}
+function warmupOcr() {
+  if (process.env.OCR_WARMUP === '0') return
+  // 启动后预热一次，让 Python 依赖和 ONNX 模型文件进入系统缓存；不阻塞服务启动
+  setTimeout(() => {
+    enqueueOcr([], { warmup: true })
+      .then(() => console.log('OCR 预热完成'))
+      .catch((e) => console.warn('OCR 预热跳过：', e.message || e))
+  }, 1200)
+}
+
+// 取消排队中或正在跑的 OCR：排队任务直接移出队列，运行中的任务杀掉 Python 子进程
+function cancelOcr(requestId) {
+  const rid = String(requestId || '')
+  if (!rid) return false
+  const queuedIndex = ocrQueue.findIndex((j) => j.clientId === rid)
+  if (queuedIndex >= 0) {
+    const [job] = ocrQueue.splice(queuedIndex, 1)
+    job.cancelled = true
+    job.reject(new Error('识别已取消'))
+    ocrJobs.delete(rid)
+    return true
+  }
+  if (ocrRunning && ocrRunning.clientId === rid) {
+    ocrRunning.cancelled = true
+    ocrRunning.reject(new Error('识别已取消'))
+    if (ocrRunning.child) ocrRunning.child.kill()
+    return true
+  }
+  return false
 }
 
 function avatarLibDir() {
@@ -216,6 +329,51 @@ function uploadPath(id) {
   return fs.existsSync(f) ? f : null
 }
 
+function shotPath(name) {
+  const safe = path.basename(String(name || ''))
+  const candidates = [path.join(DATA_DIR, 'shots', safe), path.join(ROOT, 'shots', safe), path.join(UPLOAD_DIR, safe)]
+  return candidates.find((f) => fs.existsSync(f) && fs.statSync(f).isFile()) || null
+}
+
+// 登录后才允许看截图；缩略图按需生成并缓存，避免详情页反复拉原图
+const thumbJobs = new Map()
+function thumbPathFor(source, width) {
+  const key = crypto.createHash('sha1').update(source).digest('hex').slice(0, 16)
+  return path.join(THUMB_DIR, `${key}-${width}.webp`)
+}
+function ensureThumb(source, width) {
+  const out = thumbPathFor(source, width)
+  try {
+    if (fs.existsSync(out) && fs.statSync(out).mtimeMs >= fs.statSync(source).mtimeMs) return Promise.resolve(out)
+  } catch (e) {
+    /* ignore */
+  }
+  const key = out
+  if (thumbJobs.has(key)) return thumbJobs.get(key)
+  try {
+    if (!fs.existsSync(THUMB_DIR)) fs.mkdirSync(THUMB_DIR, { recursive: true })
+  } catch (e) {
+    return Promise.resolve(null)
+  }
+  const job = runPy(path.join(WEB_DIR, 'thumb.py'), [source, out, String(width)], 30000)
+    .then(() => (fs.existsSync(out) ? out : null))
+    .catch((e) => {
+      console.warn('[thumb] 生成失败，回退原图：', e.message || e)
+      return null
+    })
+    .finally(() => thumbJobs.delete(key))
+  thumbJobs.set(key, job)
+  return job
+}
+function requireLogin(req, res) {
+  const ctx = makeRoleChecker(req)
+  if (!ctx.user) {
+    json(res, 401, { ok: false, error: '请先登录后查看截图' })
+    return null
+  }
+  return ctx
+}
+
 // ---------------- 账号与权限 ----------------
 function makeRoleChecker(req) {
   const user = auth.userFromRequest(req)
@@ -229,6 +387,92 @@ function makeRoleChecker(req) {
     allow: (action) => perms.can(user, action),
     canSeason: (season) => perms.canManageSeason(user, season)
   }
+}
+
+// 登录失败限流：同一 IP + 用户名 10 分钟内最多失败 5 次
+const LOGIN_WINDOW_MS = Number(process.env.LOGIN_WINDOW_MS || 10 * 60 * 1000)
+const LOGIN_MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS || 5)
+const loginFails = new Map()
+function clientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+  return xff || req.socket.remoteAddress || 'unknown'
+}
+function loginKey(req, username) {
+  return `${clientIp(req)}|${String(username || '').slice(0, 64).toLowerCase()}`
+}
+function loginBlockSeconds(req, username) {
+  const key = loginKey(req, username)
+  const item = loginFails.get(key)
+  if (!item) return 0
+  const now = Date.now()
+  if (now - item.first > LOGIN_WINDOW_MS) {
+    loginFails.delete(key)
+    return 0
+  }
+  if (item.count < LOGIN_MAX_FAILS) return 0
+  return Math.max(1, Math.ceil((item.first + LOGIN_WINDOW_MS - now) / 1000))
+}
+function recordLoginFail(req, username) {
+  const key = loginKey(req, username)
+  const now = Date.now()
+  const item = loginFails.get(key)
+  if (!item || now - item.first > LOGIN_WINDOW_MS) {
+    loginFails.set(key, { first: now, count: 1 })
+  } else {
+    item.count += 1
+  }
+  if (loginFails.size > 5000) {
+    for (const [k, v] of loginFails) if (now - v.first > LOGIN_WINDOW_MS) loginFails.delete(k)
+  }
+}
+function clearLoginFails(req, username) {
+  loginFails.delete(loginKey(req, username))
+}
+
+// 读多写少的重查询加短 TTL 缓存；任何写操作后立即清空
+const DB_CACHE_TTL = Number(process.env.DB_CACHE_TTL || 15000)
+const DB_CACHE_ACTIONS = new Set(['overview', 'ranking', 'playerDetail'])
+const DB_WRITE_ACTIONS = new Set([
+  'saveMatch',
+  'saveMatchEdit',
+  'deleteMatch',
+  'updateMatchSeason',
+  'addSeason',
+  'createPerson',
+  'renamePerson',
+  'deletePerson',
+  'bindAccounts',
+  'unbindAccounts',
+  'saveSettings',
+  'setScoringModel',
+  'recalibrate',
+  'recalcAll',
+  'addChampion',
+  'updateChampion',
+  'deleteChampion',
+  'deleteSeason'
+])
+const dbCache = new Map()
+function dbCacheKey(action, payload) {
+  return action + ':' + JSON.stringify(payload ?? {})
+}
+function dbCacheGet(action, payload) {
+  if (!DB_CACHE_ACTIONS.has(action)) return undefined
+  const key = dbCacheKey(action, payload)
+  const hit = dbCache.get(key)
+  if (!hit) return undefined
+  if (hit.expires < Date.now()) {
+    dbCache.delete(key)
+    return undefined
+  }
+  return hit.data
+}
+function dbCacheSet(action, payload, data) {
+  if (!DB_CACHE_ACTIONS.has(action)) return
+  dbCache.set(dbCacheKey(action, payload), { data, expires: Date.now() + DB_CACHE_TTL })
+}
+function invalidateDbCache() {
+  dbCache.clear()
 }
 
 function matchIdOf(payload) {
@@ -276,8 +520,17 @@ async function handleAuth(req, res, url) {
   }
   if (p === '/api/auth/login') {
     const { username, password } = await readJson(req)
+    const block = loginBlockSeconds(req, username)
+    if (block > 0) {
+      res.setHeader('Retry-After', String(block))
+      return json(res, 429, { ok: false, error: `登录失败次数过多，请 ${Math.ceil(block / 60)} 分钟后再试` })
+    }
     const user = auth.verify(username, password)
-    if (!user) return json(res, 401, { ok: false, error: '用户名或密码不对' })
+    if (!user) {
+      recordLoginFail(req, username)
+      return json(res, 401, { ok: false, error: '用户名或密码不对' })
+    }
+    clearLoginFails(req, username)
     res.setHeader('Set-Cookie', auth.issueCookie(user))
     return json(res, 200, { ok: true, user })
   }
@@ -373,12 +626,14 @@ async function handleAdmin(req, res, url, ctx) {
       const cur = path.join(DATA_DIR, 'civilwar.db')
       if (fs.existsSync(cur)) fs.copyFileSync(cur, auto)
       db.replaceDbFromBuffer(buf)
+      invalidateDbCache()
       return json(res, 200, { ok: true, legacy: true, backup: path.basename(auto) })
     }
     const tmp = path.join(DATA_DIR, `.restore-${Date.now()}.tar.gz`)
     try {
       fs.writeFileSync(tmp, buf)
       const result = await backup.restoreFullBackup({ archiveFile: tmp, dataDir: DATA_DIR, rootDir: ROOT, db, auth })
+      invalidateDbCache()
       return json(res, 200, { ok: true, ...result, relogin: true })
     } catch (e) {
       return json(res, 400, { ok: false, error: '完整恢复失败：' + (e.message || e) })
@@ -407,7 +662,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, {
         ok: true,
         version: process.env.APP_VERSION || '2.0.0',
-        dataDir: DATA_DIR,
+        // 不返回服务器绝对路径，避免泄露部署目录
         role: ctx.role,
         user: ctx.user,
         guest_view: ['matches', 'ranking', 'players']
@@ -426,6 +681,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (p.startsWith('/api/image/')) {
+      if (!requireLogin(req, res)) return
       const file = uploadPath(p.slice('/api/image/'.length))
       if (!file) return json(res, 404, { ok: false, error: '图片不存在' })
       return serveFile(res, file, 'private, max-age=86400')
@@ -433,22 +689,48 @@ const server = http.createServer(async (req, res) => {
 
     // 历史截图（库里存的是路径，网页版按文件名到 shots / uploads 里找）
     if (p.startsWith('/api/shot/')) {
-      const name = path.basename(decodeURIComponent(p.slice('/api/shot/'.length)))
-      const candidates = [path.join(DATA_DIR, 'shots', name), path.join(ROOT, 'shots', name), path.join(UPLOAD_DIR, name)]
-      const hit = candidates.find((f) => fs.existsSync(f))
+      if (!requireLogin(req, res)) return
+      const hit = shotPath(decodeURIComponent(p.slice('/api/shot/'.length)))
       if (!hit) return json(res, 404, { ok: false, error: '截图不在服务器上' })
       return serveFile(res, hit, 'private, max-age=86400')
     }
 
-    // OCR 识别
+    // 预览缩略图：/api/thumb/image/<id>?w=960 或 /api/thumb/shot/<name>?w=960
+    if (p.startsWith('/api/thumb/image/') || p.startsWith('/api/thumb/shot/')) {
+      if (!requireLogin(req, res)) return
+      const isImage = p.startsWith('/api/thumb/image/')
+      const raw = isImage
+        ? p.slice('/api/thumb/image/'.length)
+        : decodeURIComponent(p.slice('/api/thumb/shot/'.length))
+      const source = isImage ? uploadPath(raw) : shotPath(raw)
+      if (!source) return json(res, 404, { ok: false, error: '图片不存在' })
+      const width = Math.max(240, Math.min(1600, Number(url.searchParams.get('w')) || 960))
+      const thumb = await ensureThumb(source, width)
+      if (!thumb) return serveFile(res, source, 'private, max-age=86400')
+      return serveFile(res, thumb, 'private, max-age=604800')
+    }
+
+    // OCR 识别（单并发队列）
+    if (p === '/api/ocr/status' && req.method === 'GET') {
+      const ctx = makeRoleChecker(req)
+      if (!ctx.allow('saveMatch')) return json(res, 403, { ok: false, error: '只有管理员可以识别截图' })
+      return json(res, 200, { ok: true, ...ocrStatus(url.searchParams.get('requestId') || '') })
+    }
+    if (p === '/api/ocr/cancel') {
+      const ctx = makeRoleChecker(req)
+      if (!ctx.allow('saveMatch')) return json(res, 403, { ok: false, error: '只有管理员可以取消识别' })
+      const body = await readJson(req)
+      const cancelled = cancelOcr(body?.requestId || body?.request_id)
+      return json(res, 200, { ok: true, cancelled })
+    }
     if (p === '/api/ocr') {
       const ctx = makeRoleChecker(req)
       if (!ctx.allow('saveMatch')) return json(res, 403, { ok: false, error: '只有管理员可以识别截图' })
       const { ids } = await readJson(req)
       const files = (ids || []).map(uploadPath).filter(Boolean)
       if (!files.length) return json(res, 400, { ok: false, error: '没有有效图片' })
-      const out = await runPy(path.join(ROOT, 'ocr', 'ocr_main.py'), files)
-      return json(res, 200, { ok: true, results: out.results })
+      const out = await enqueueOcr(files, { clientId: req.headers['x-ocr-request'] })
+      return json(res, 200, { ok: true, results: out.results, queue: ocrStatus(req.headers['x-ocr-request']) })
     }
 
     // 双图解析
@@ -535,6 +817,8 @@ const server = http.createServer(async (req, res) => {
         })
       }
       const payload = req.method === 'POST' ? await readJson(req) : {}
+      const cached = dbCacheGet(action, payload)
+      if (cached !== undefined) return json(res, 200, { ok: true, data: cached })
 
       // 赛季内写操作：服务端强制校验白名单，不能只靠前端隐藏按钮
       if (perms.isSeasonAction(action)) {
@@ -564,10 +848,13 @@ const server = http.createServer(async (req, res) => {
             return json(res, 500, { ok: false, error: '赛季创建后授权失败：' + (e.message || e) })
           }
         }
+        invalidateDbCache()
         return json(res, 200, { ok: true, data: result, season: name, seasons: (auth.userFromRequest(req) || {}).seasons || [] })
       }
 
       const result = await db[action](payload)
+      if (DB_CACHE_ACTIONS.has(action)) dbCacheSet(action, payload, result)
+      if (DB_WRITE_ACTIONS.has(action)) invalidateDbCache()
       if (action === 'deleteSeason') {
         const name = String((typeof payload === 'string' ? payload : payload && payload.name) || '').trim()
         if (name) auth.removeSeasonFromAll(name)
@@ -615,6 +902,7 @@ async function main() {
   server.listen(PORT, () => {
     console.log(`内战助手 · 网页版已启动：http://127.0.0.1:${PORT}`)
     console.log('数据目录：', DATA_DIR)
+    warmupOcr()
   })
 }
 

@@ -550,7 +550,9 @@ const OCR_STEPS = ['识别文字', '解析字段', '头像认英雄', '生成预
 const ocrStep = ref(-1)
 const elapsedSec = ref(0)
 let ocrTimer = null
+let ocrQueueTimer = null
 let ocrController = null
+let ocrRequestId = ''
 let previewSeq = 0
 const meta = reactive({
   match_time: '',
@@ -650,6 +652,8 @@ onMounted(async () => {
 onUnmounted(() => {
   document.removeEventListener('paste', onPaste)
   stopOcrClock()
+  stopOcrQueuePoll()
+  if (ocrRequestId) api.ocrCancel(ocrRequestId).catch(() => {})
   if (ocrController) ocrController.abort()
   releaseSlot('base')
   releaseSlot('adv')
@@ -867,6 +871,7 @@ function resetAll() {
     clearInterval(ocrTimer)
     ocrTimer = null
   }
+  stopOcrQueuePoll()
 }
 
 function goMatches() {
@@ -907,7 +912,40 @@ function stopOcrClock() {
   }
 }
 
+function stopOcrQueuePoll() {
+  if (ocrQueueTimer) {
+    clearInterval(ocrQueueTimer)
+    ocrQueueTimer = null
+  }
+}
+
+// 轮询服务端单并发队列，排队时告诉用户前面还有几位
+function startOcrQueuePoll(requestId, signal) {
+  stopOcrQueuePoll()
+  const tick = async () => {
+    if (!recognizing.value) return
+    try {
+      const s = await api.ocrStatus(requestId, { signal })
+      if (ocrStep.value !== 0) return
+      if (s.mine_running) {
+        progressText.value = '正在识别截图文字（首次加载模型约需数秒）…'
+      } else if (s.ahead > 0) {
+        progressText.value = `OCR 排队中，前面还有 ${s.ahead} 位，请保持页面打开…`
+      } else if (s.ahead === 0) {
+        progressText.value = '已轮到本任务，正在启动识别…'
+      } else if (s.busy) {
+        progressText.value = 'OCR 服务正在处理其他任务，正在排队…'
+      }
+    } catch (e) {
+      /* 轮询失败不影响正式识别请求 */
+    }
+  }
+  tick()
+  ocrQueueTimer = setInterval(tick, 1500)
+}
+
 function cancelRecognize() {
+  if (ocrRequestId) api.ocrCancel(ocrRequestId).catch(() => {})
   if (ocrController) ocrController.abort()
 }
 
@@ -924,10 +962,13 @@ async function recognize() {
   startOcrClock()
   ocrController = new AbortController()
   const signal = ocrController.signal
+  const requestId = `ocr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  ocrRequestId = requestId
   try {
-    progressText.value = '正在识别截图文字（首次加载模型约需数秒）…'
+    progressText.value = '正在提交识别任务…'
+    startOcrQueuePoll(requestId, signal)
     const paths = [baseImg.value.path, advImg.value?.path].filter(Boolean)
-    const ocr = await api.recognize(paths, { signal })
+    const ocr = await api.recognize(paths, { signal, requestId })
     ocrList.value = ocr.results
     ocrStep.value = 1
     progressText.value = '正在解析字段并合并两张截图…'
@@ -960,7 +1001,9 @@ async function recognize() {
   } finally {
     recognizing.value = false
     stopOcrClock()
+    stopOcrQueuePoll()
     ocrController = null
+    if (ocrRequestId === requestId) ocrRequestId = ''
   }
 }
 

@@ -900,6 +900,19 @@ body {
   gap: 10px;
   min-height: 120px;
 }
+.list-pager {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+@media (max-width: 720px) {
+  .list-pager {
+    justify-content: space-between;
+  }
+}
 .m-match-card,
 .m-rank-card {
   border: 1px solid var(--line-2);
