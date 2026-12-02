@@ -25,11 +25,29 @@ function remove(p) {
   fs.rmSync(p, { recursive: true, force: true })
 }
 
+function copyTree(src, dest) {
+  const st = fs.lstatSync(src)
+  if (st.isDirectory()) {
+    ensureDir(dest)
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      copyTree(path.join(src, entry.name), path.join(dest, entry.name))
+    }
+    return
+  }
+  // 目录软链接不跟随，避免 Windows junction / 链接造成递归环
+  if (st.isSymbolicLink() && fs.statSync(src).isDirectory()) return
+  ensureDir(path.dirname(dest))
+  fs.copyFileSync(src, dest)
+}
+
 function copy(src, dest) {
   if (!exists(src)) return false
-  ensureDir(path.dirname(dest))
-  fs.cpSync(src, dest, { recursive: true, force: true })
-  return true
+  try {
+    copyTree(src, dest)
+    return true
+  } catch (e) {
+    throw new Error(`复制 ${src} 失败：${e.message || e}`)
+  }
 }
 
 function countFiles(dir) {
@@ -129,7 +147,7 @@ function replaceDir(src, dest, tag) {
   const backup = `${dest}.restore-bak-${tag}`
   if (exists(dest)) fs.renameSync(dest, backup)
   try {
-    fs.cpSync(src, dest, { recursive: true, force: true })
+    copy(src, dest)
     if (exists(backup)) remove(backup)
     return null
   } catch (e) {
