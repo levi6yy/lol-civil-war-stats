@@ -231,22 +231,33 @@
             </template>
           </el-table-column>
           <template #empty>
-            <div v-if="loading" class="empty-tip">正在计算排行榜…</div>
-            <div v-else-if="loadError" class="empty-tip">
-              {{ loadError }}
-              <el-button text type="primary" size="small" @click="load">重试</el-button>
-            </div>
-            <div v-else class="empty-tip">暂无数据</div>
+            <StatePanel v-if="loading" type="loading" title="正在计算排行榜…" compact />
+            <StatePanel
+              v-else-if="loadError"
+              type="error"
+              title="排行榜加载失败"
+              :description="loadError"
+              action-text="重试"
+              compact
+              @action="load"
+            />
+            <StatePanel v-else type="empty" title="暂无排行数据" description="录入对局后这里会自动生成排名" compact />
           </template>
         </el-table>
 
         <div v-else v-loading="loading" element-loading-text="正在计算排行榜…" class="mobile-card-list">
-          <div v-if="!rows.length" class="empty-tip">
-            <template v-if="loadError">
-              {{ loadError }}
-              <el-button text type="primary" size="small" @click="load">重试</el-button>
-            </template>
-            <template v-else-if="!loading">暂无数据</template>
+          <div v-if="!rows.length">
+            <StatePanel v-if="loading" type="loading" title="正在计算排行榜…" compact />
+            <StatePanel
+              v-else-if="loadError"
+              type="error"
+              title="排行榜加载失败"
+              :description="loadError"
+              action-text="重试"
+              compact
+              @action="load"
+            />
+            <StatePanel v-else type="empty" title="暂无排行数据" description="录入对局后这里会自动生成排名" compact />
           </div>
           <div v-for="(row, idx) in pagedRows" :key="row.person_id || row.player_id" class="m-rank-card" @click="showPlayer(row)">
             <div class="m-rank-no">{{ rankOffset + idx + 1 }}</div>
@@ -290,10 +301,14 @@
       <div v-if="playerLoading" class="drawer-loading">
         <el-skeleton :rows="7" animated />
       </div>
-      <div v-else-if="playerError" class="empty-tip">
-        {{ playerError }}
-        <el-button v-if="focus" text type="primary" size="small" @click="showPlayer(focus)">重试</el-button>
-      </div>
+      <StatePanel
+        v-else-if="playerError"
+        type="error"
+        title="选手详情加载失败"
+        :description="playerError"
+        :action-text="focus ? '重试' : ''"
+        @action="focus && showPlayer(focus)"
+      />
       <div v-else-if="focus && player">
         <div class="kpi-row" style="margin-bottom: 14px">
           <div class="kpi">
@@ -361,6 +376,7 @@ import { api, db, METRICS, POSITIONS, V4_METRICS, fmt, kNumber, metricDef, resol
 import { gradeOf } from '../scoring'
 import { playerTags } from '../playerTags'
 import { useIsMobile } from '../useMobile'
+import StatePanel from '../components/StatePanel.vue'
 
 const emit = defineEmits(['navigate'])
 const isMobile = useIsMobile()

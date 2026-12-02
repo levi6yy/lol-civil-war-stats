@@ -26,6 +26,41 @@ function csvText(headers, rows) {
   return '\ufeff' + lines.join('\r\n')
 }
 
+// 恢复上传走 XHR，才能拿到真实的上传字节进度；fetch 目前不暴露 upload progress。
+function postBinaryWithProgress(url, body, onProgress = () => {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', url, true)
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.withCredentials = true
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable || !ev.total) return
+      const ratio = Math.max(0, Math.min(1, ev.loaded / ev.total))
+      onProgress({
+        phase: 'upload',
+        loaded: ev.loaded,
+        total: ev.total,
+        percent: 6 + ratio * 74,
+        message: ratio >= 1 ? '上传完成，等待服务器处理…' : '正在上传备份文件…'
+      })
+    }
+    xhr.upload.onload = () => {
+      onProgress({ phase: 'process', percent: 82, message: '上传完成，服务器正在解压、校验并覆盖数据…' })
+    }
+    xhr.onload = () => {
+      let j = {}
+      try {
+        j = JSON.parse(xhr.responseText || '{}')
+      } catch (_) { /* ignore */ }
+      if (xhr.status >= 200 && xhr.status < 300 && j.ok) resolve(j)
+      else reject(new Error(j.error || `恢复失败（HTTP ${xhr.status}）`))
+    }
+    xhr.onerror = () => reject(new Error('网络中断，恢复失败；请检查服务是否仍在运行'))
+    xhr.ontimeout = () => reject(new Error('恢复请求超时'))
+    xhr.send(body)
+  })
+}
+
 async function postJson(url, body, { timeout = 30000, signal, headers: extraHeaders } = {}) {
   const ctrl = new AbortController()
   let timedOut = false
@@ -290,7 +325,8 @@ function installWebApi() {
       downloadBlob(filename, blob)
       return { ok: true, path: '浏览器下载：' + filename }
     },
-    async backupDb() {
+    async backupDb(onProgress = () => {}) {
+      onProgress({ phase: 'server', percent: 8, message: '服务器正在打包数据库、账号、截图和赛季信息…' })
       const r = await fetch('/api/admin/backup', { credentials: 'same-origin' })
       if (!r.ok) {
         let msg = '备份失败'
@@ -303,21 +339,49 @@ function installWebApi() {
       const cd = r.headers.get('content-disposition') || ''
       const m = /filename="([^"]+)"/.exec(cd)
       const name = m ? m[1] : `civilwar-full-${Date.now()}.tar.gz`
-      downloadBlob(name, await r.blob())
+      const total = Number(r.headers.get('content-length')) || 0
+      let blob
+      if (r.body && typeof r.body.getReader === 'function') {
+        const reader = r.body.getReader()
+        const chunks = []
+        let received = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          chunks.push(value)
+          received += value.length
+          const percent = total
+            ? 45 + Math.min(50, (received / total) * 50)
+            : Math.min(92, 45 + received / (1024 * 1024) * 0.8)
+          onProgress({
+            phase: 'download',
+            loaded: received,
+            total,
+            percent,
+            message: total ? '正在下载完整备份…' : '正在接收完整备份…'
+          })
+        }
+        blob = new Blob(chunks, { type: 'application/gzip' })
+      } else {
+        onProgress({ phase: 'download', percent: 60, message: '正在下载完整备份…' })
+        blob = await r.blob()
+      }
+      onProgress({ phase: 'done', percent: 100, message: '备份已生成，正在交给浏览器保存…' })
+      downloadBlob(name, blob)
       return { ok: true, path: '浏览器下载：' + name }
     },
-    async restoreDb() {
+    async restoreDb(onProgress = () => {}) {
       const files = await pickFiles(false, '.tar.gz,.tgz,.db,application/gzip,application/x-sqlite3')
       if (!files.length) return { ok: false }
+      onProgress({ phase: 'read', percent: 3, message: '正在读取备份文件…' })
       const buf = await files[0].arrayBuffer()
-      const r = await fetch('/api/admin/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
-        credentials: 'same-origin',
-        body: buf
-      })
-      const j = await r.json()
-      if (!r.ok || !j.ok) throw new Error(j.error || '恢复失败')
+      onProgress({ phase: 'upload', loaded: 0, total: buf.byteLength, percent: 6, message: '正在上传备份文件…' })
+      const j = await postBinaryWithProgress(
+        '/api/admin/restore',
+        buf,
+        (p) => onProgress({ ...p, message: p.message || '正在上传备份文件…' })
+      )
+      onProgress({ phase: 'done', percent: 100, message: '恢复完成，正在刷新页面…' })
       return { ok: true, backup: j.backup, autoBackup: j.autoBackup, legacy: !!j.legacy, relogin: !j.legacy }
     },
     authMe: null

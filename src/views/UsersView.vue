@@ -50,7 +50,9 @@
             <el-button v-if="row.role !== 'super_admin'" size="small" text type="danger" @click="remove(row)">删除</el-button>
           </template>
         </el-table-column>
-        <template #empty><div class="empty-tip">还没有账号</div></template>
+        <template #empty>
+          <StatePanel type="empty" title="还没有账号" description="第一个注册的账号会自动成为总管理员" compact />
+        </template>
       </el-table>
       <div class="muted" style="font-size: 11.5px; margin-top: 10px; line-height: 1.7">
         游客：只读对局列表、排行榜、选手详情，可切换评分模型。<br />
@@ -115,6 +117,7 @@ import { onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { db } from '../api'
 import { roleText } from '../auth'
+import StatePanel from '../components/StatePanel.vue'
 
 const users = ref([])
 const seasonNames = ref([])

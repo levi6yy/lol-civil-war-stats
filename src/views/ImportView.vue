@@ -565,8 +565,34 @@ const seasons = ref([])
 const seasonOptions = computed(() => (seasons.value || []).filter((s) => canManageSeason(s.name)))
 const champions = ref([])
 const championOptions = ref([])
-const championQuery = ref('')
 const suggestions = ref({})
+const championQuery = ref('')
+// 全量 173 个英雄只按当前搜索词过滤一次；每个选手的「常用 / 全部」分组也缓存，
+// 避免模板里每个单元格重复调用 championGroups() 时反复扫全表。
+const championGroupLookup = computed(() => {
+  const query = championQuery.value.trim()
+  const all = championOptions.value || []
+  const suggestionMap = suggestions.value || {}
+  const optionSet = new Set(all.map((o) => o.value))
+  const filtered = query ? all.filter((o) => championMatches(o, query)) : all
+  const filteredNames = filtered.map((o) => o.value)
+  const cache = new Map()
+  function groupsFor(playerId) {
+    if (cache.has(playerId)) return cache.get(playerId)
+    const rec = (suggestionMap[playerId] || [])
+      .map((s) => s.champion_name)
+      .filter(Boolean)
+      .slice(0, 6)
+    const recSet = new Set(rec.filter((n) => optionSet.has(n)))
+    const group = {
+      rec: filteredNames.filter((n) => recSet.has(n)),
+      rest: filteredNames.filter((n) => !recSet.has(n))
+    }
+    cache.set(playerId, group)
+    return group
+  }
+  return { groupsFor }
+})
 const personNames = ref([])
 const accountPersonMap = ref({})
 const avatarBusy = ref(false)
@@ -884,17 +910,7 @@ function onChampionFilter(q) {
 }
 
 function championGroups(row) {
-  const rec = (suggestions.value[row.player_id] || []).map((s) => s.champion_name).filter(Boolean).slice(0, 6)
-  const recInAll = rec.filter((n) => championOptions.value.some((o) => o.value === n))
-  if (!championQuery.value) {
-    const rest = championOptions.value.map((o) => o.value).filter((n) => !recInAll.includes(n))
-    return { rec: recInAll, rest }
-  }
-  const filtered = championOptions.value.filter((o) => championMatches(o, championQuery.value)).map((o) => o.value)
-  return {
-    rec: filtered.filter((n) => recInAll.includes(n)),
-    rest: filtered.filter((n) => !recInAll.includes(n))
-  }
+  return championGroupLookup.value.groupsFor(row.player_id)
 }
 
 function startOcrClock() {

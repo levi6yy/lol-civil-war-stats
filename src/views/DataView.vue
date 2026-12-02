@@ -332,6 +332,28 @@
         <el-button type="primary" @click="createChampion">保存</el-button>
       </template>
     </el-dialog>
+
+    <div v-if="task.visible" class="task-overlay" role="dialog" aria-modal="true" aria-busy="true">
+      <div class="task-panel">
+        <div class="task-kicker">LONG TASK · 长任务进行中</div>
+        <div class="task-title">{{ task.title }}</div>
+        <div class="task-stage">{{ task.stage }}</div>
+        <div class="task-bar">
+          <div class="task-bar-inner" :style="{ width: task.percent + '%' }"></div>
+        </div>
+        <div class="task-meta">
+          <span>{{ task.percent }}%</span>
+          <span>{{ task.detail }}</span>
+        </div>
+        <div class="task-warning">
+          <strong>不要关闭页面</strong>：{{ task.warning }}
+        </div>
+        <div v-if="task.error" class="task-result">{{ task.error }}</div>
+        <div v-if="task.error" style="margin-top: 12px; text-align: right">
+          <el-button size="small" @click="closeTask">关闭</el-button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -364,6 +386,74 @@ const isWeb = !!(window.api && window.api.uploadFile)
 const scoreInfo = ref({})
 const isOptimized = computed(() => (scoreInfo.value.model || {}).id === 'optimized')
 const recalibrating = ref(false)
+
+// 长任务统一进度：备份 / 恢复 / 重新标定共用一层遮罩，明确阶段和“不要关闭页面”
+const task = reactive({
+  visible: false,
+  title: '',
+  stage: '',
+  percent: 0,
+  detail: '',
+  warning: '',
+  error: ''
+})
+let taskTicker = null
+
+function stopTaskTicker() {
+  if (taskTicker) {
+    clearInterval(taskTicker)
+    taskTicker = null
+  }
+}
+
+function beginTask(title, warning) {
+  stopTaskTicker()
+  Object.assign(task, {
+    visible: true,
+    title,
+    stage: '准备中…',
+    percent: 3,
+    detail: '',
+    warning,
+    error: ''
+  })
+}
+
+function updateTaskProgress(p = {}) {
+  if (!task.visible) return
+  if (typeof p.percent === 'number' && Number.isFinite(p.percent)) {
+    task.percent = Math.max(0, Math.min(100, Math.round(p.percent)))
+  }
+  if (p.message) task.stage = p.message
+  if (p.loaded != null && p.total) {
+    task.detail = `${fmtSize(p.loaded)} / ${fmtSize(p.total)}`
+  }
+}
+
+function finishTask(message) {
+  stopTaskTicker()
+  task.percent = 100
+  task.stage = message || '已完成'
+}
+
+function failTask(title, e) {
+  stopTaskTicker()
+  task.title = title
+  task.error = String(e?.message || e || '未知错误')
+}
+
+function closeTask() {
+  stopTaskTicker()
+  task.visible = false
+  task.error = ''
+}
+
+function fmtSize(n) {
+  const v = Number(n) || 0
+  if (v >= 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB'
+  if (v >= 1024) return (v / 1024).toFixed(1) + ' KB'
+  return v + ' B'
+}
 
 // 评分调参（位置差距保留比例 %，胜负系数 ±%）
 const tuning = reactive({ posKeep: 30, winMod: 8 })
@@ -472,17 +562,37 @@ function resetTuning() {
 }
 
 async function recalibrate() {
+  beginTask(
+    '正在重新标定并重算全部对局',
+    '标定会按位置重算分位阈值和评分，数据量越大耗时越长；期间不要刷新页面或重复点击标定。'
+  )
+  task.percent = 6
+  task.stage = '读取对局与英雄明细…'
+  taskTicker = setInterval(() => {
+    if (!task.visible) return
+    task.percent = Math.min(88, task.percent + 6)
+    task.stage =
+      task.percent < 30
+        ? '读取对局与英雄明细…'
+        : task.percent < 62
+          ? '按位置计算分位阈值与位置系数…'
+          : '写入标定结果并重算评分…'
+  }, 900)
   recalibrating.value = true
   try {
     const r = await db('recalibrate')
     scoreInfo.value = await db('scoringInfo')
     const parts = (scoreInfo.value.byPos || []).map((x) => `${x.position} ${fmt(x.avg_score, 2)}`).join('，')
+    finishTask('标定完成，已重算全部对局')
     ElMessage.success(`已重新标定 ${r.matches} 场，五位置均分：${parts}`)
     emit('changed')
+    setTimeout(closeTask, 700)
   } catch (e) {
+    failTask('重新标定失败', e)
     ElMessage.error('标定失败：' + (e?.message || e))
   } finally {
     recalibrating.value = false
+    stopTaskTicker()
   }
 }
 
@@ -616,11 +726,17 @@ async function exportMatches() {
 }
 
 async function backup() {
+  beginTask(
+    '正在生成完整备份',
+    '打包期间服务器会读取数据库、账号、截图和赛季信息，耗时取决于数据量；期间不要重复点击备份。'
+  )
   try {
-    const r = await api.backupDb()
+    const r = await api.backupDb((p) => updateTaskProgress(p))
+    finishTask('备份完成，浏览器正在保存文件…')
     if (r?.ok) ElMessage.success('完整备份完成：' + r.path)
+    setTimeout(closeTask, 700)
   } catch (e) {
-    ElMessageBox.alert(String(e.message || e), '备份失败', { type: 'error' })
+    failTask('备份失败', e)
   }
 }
 
@@ -638,14 +754,21 @@ async function restore() {
   } catch (e) {
     return
   }
+  beginTask(
+    '正在从完整备份恢复',
+    '恢复期间服务器会覆盖数据库和截图，请不要刷新、关闭页面或再次点击恢复；完成后页面会自动刷新并需要重新登录。'
+  )
   try {
-    const r = await api.restoreDb()
-    if (r?.ok) {
-      ElMessage.success('完整恢复完成，页面即将刷新，请用备份里的账号重新登录')
-      setTimeout(() => window.location.reload(), 900)
+    const r = await api.restoreDb((p) => updateTaskProgress(p))
+    if (!r?.ok) {
+      closeTask()
+      return
     }
+    finishTask('恢复完成，页面即将刷新，请用备份里的账号重新登录…')
+    ElMessage.success('完整恢复完成，页面即将刷新')
+    setTimeout(() => window.location.reload(), 1100)
   } catch (e) {
-    ElMessageBox.alert(String(e.message || e), '恢复失败', { type: 'error' })
+    failTask('恢复失败', e)
   }
 }
 

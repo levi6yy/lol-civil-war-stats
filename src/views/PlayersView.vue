@@ -23,6 +23,15 @@
             </el-input>
             <div v-loading="listLoading" element-loading-text="正在加载选手…" class="player-list" ref="playerListRef" @scroll="rememberListScroll">
               <el-skeleton v-if="listLoading && !players.length" :rows="6" animated />
+              <StatePanel
+                v-else-if="listError"
+                type="error"
+                title="选手列表加载失败"
+                :description="listError"
+                action-text="重试"
+                compact
+                @action="initPlayers"
+              />
               <template v-else>
                 <div
                   v-for="p in filteredPlayers"
@@ -44,7 +53,13 @@
                     >
                   </div>
                 </div>
-                <div v-if="!filteredPlayers.length" class="empty-tip">暂无选手</div>
+                <StatePanel
+                  v-if="!filteredPlayers.length"
+                  type="empty"
+                  :title="keyword ? '没有匹配的选手' : '暂无选手'"
+                  :description="keyword ? '换个关键词试试，或清空搜索' : '录入对局并绑定选手后会出现在这里'"
+                  compact
+                />
               </template>
             </div>
           </div>
@@ -53,7 +68,20 @@
         <el-col id="player-detail" :span="17" v-loading="detailLoading && !!detail" element-loading-text="正在加载选手详情…">
           <div v-if="!detail" class="card">
             <el-skeleton v-if="detailLoading" :rows="6" animated />
-            <div v-else class="empty-tip">左侧选择一名选手查看详情</div>
+            <StatePanel
+              v-else-if="detailError"
+              type="error"
+              title="选手详情加载失败"
+              :description="detailError"
+              action-text="重试"
+              @action="current && fetchDetail(current)"
+            />
+            <StatePanel
+              v-else
+              type="empty"
+              title="左侧选择一名选手查看详情"
+              description="列表里点选后，这里会展示评分、英雄池与近期对局"
+            />
           </div>
           <template v-else>
             <div class="card player-head">
@@ -430,6 +458,7 @@ import { computed, inject, nextTick, onActivated, onMounted, ref } from 'vue'
 import { db, POSITIONS, fmt, kNumber, resolveViewModel, setViewModel, ui } from '../api'
 import { gradeOf } from '../scoring'
 import { useIsMobile } from '../useMobile'
+import StatePanel from '../components/StatePanel.vue'
 
 defineEmits(['navigate'])
 const isMobile = useIsMobile()
@@ -440,12 +469,14 @@ const playerListRef = ref(null)
 let savedScrollTop = 0
 let savedListScrollTop = 0
 const listLoading = ref(false)
+const listError = ref('')
 const dataVersion = inject('dataVersion', ref(0))
 let lastDataVersion = dataVersion.value
 const keyword = ref('')
 const current = ref('')
 const detail = ref(null)
 const detailLoading = ref(false)
+const detailError = ref('')
 const detailCache = new Map()
 let detailSeq = 0
 const seasons = ref([])
@@ -578,10 +609,16 @@ async function fetchDetail(key) {
   if (cached) detail.value = cached
   const seq = ++detailSeq
   detailLoading.value = !cached
+  detailError.value = ''
   try {
     const data = await db('playerDetail', detailParams(key))
     detailCache.set(cacheKey, data)
     if (seq === detailSeq) detail.value = data
+  } catch (e) {
+    if (seq === detailSeq) {
+      detailError.value = e?.message || '选手详情加载失败，请稍后重试'
+      if (!cached) detail.value = null
+    }
   } finally {
     if (seq === detailSeq) detailLoading.value = false
   }
@@ -642,9 +679,10 @@ onActivated(async () => {
   }
 })
 
-onMounted(async () => {
+async function initPlayers() {
   lastDataVersion = dataVersion.value
   listLoading.value = true
+  listError.value = ''
   try {
     const [model, list, seasonList] = await Promise.all([
       resolveViewModel(),
@@ -661,10 +699,14 @@ onMounted(async () => {
       players.value.find((p) => p.group_key === focus || p.player_id === focus || 'P:' + p.person_id === focus)
     if (target) await select(target)
     else if (players.value.length) await select(players.value[0])
+  } catch (e) {
+    listError.value = e?.message || '选手列表加载失败，请稍后重试'
   } finally {
     listLoading.value = false
   }
-})
+}
+
+onMounted(initPlayers)
 </script>
 
 <style scoped>

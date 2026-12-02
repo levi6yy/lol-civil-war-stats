@@ -64,9 +64,11 @@
         </div>
       </div>
       <!-- 公共页缓存：保留筛选和滚动位置，数据版本变化时由各页 onActivated 刷新 -->
-      <keep-alive :include="['DataView', 'MatchesView', 'RankingView', 'PlayersView']">
-        <component :is="currentView" @navigate="go" @changed="refreshCounts" />
-      </keep-alive>
+      <transition name="page-switch" mode="out-in">
+        <keep-alive :include="['DataView', 'MatchesView', 'RankingView', 'PlayersView']">
+          <component :is="currentView" :key="view" @navigate="go" @changed="refreshCounts" />
+        </keep-alive>
+      </transition>
     </main>
 
     <!-- 登录 / 注册 -->
@@ -125,7 +127,7 @@ const PersonsView = defineAsyncComponent(() => import('./views/PersonsView.vue')
 const DataView = defineAsyncComponent(() => import('./views/DataView.vue'))
 const UsersView = defineAsyncComponent(() => import('./views/UsersView.vue'))
 
-const view = ref('matches')
+const view = ref('ranking')
 const booting = ref(true)
 const sidebarOpen = ref(false)
 const dataVersion = ref(0)

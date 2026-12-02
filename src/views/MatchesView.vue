@@ -131,22 +131,55 @@
             </template>
           </el-table-column>
           <template #empty>
-            <div v-if="loading" class="empty-tip">正在加载对局…</div>
-            <div v-else-if="loadError" class="empty-tip">
-              {{ loadError }}
-              <el-button text type="primary" size="small" @click="load">重试</el-button>
-            </div>
-            <div v-else class="empty-tip">还没有对局数据，先去「对局录入」上传截图吧</div>
+            <StatePanel
+              v-if="loading"
+              type="loading"
+              title="正在加载对局…"
+              compact
+            />
+            <StatePanel
+              v-else-if="loadError"
+              type="error"
+              title="对局加载失败"
+              :description="loadError"
+              action-text="重试"
+              compact
+              @action="load"
+            />
+            <StatePanel
+              v-else
+              type="empty"
+              title="还没有对局数据"
+              description="先去「对局录入」上传截图吧"
+              compact
+            />
           </template>
         </el-table>
 
         <div v-else v-loading="loading" element-loading-text="正在加载对局…" class="mobile-card-list">
-          <div v-if="!rows.length" class="empty-tip">
-            <template v-if="loadError">
-              {{ loadError }}
-              <el-button text type="primary" size="small" @click="load">重试</el-button>
-            </template>
-            <template v-else-if="!loading">还没有对局数据，先去「对局录入」上传截图吧</template>
+          <div v-if="!rows.length">
+            <StatePanel
+              v-if="loading"
+              type="loading"
+              title="正在加载对局…"
+              compact
+            />
+            <StatePanel
+              v-else-if="loadError"
+              type="error"
+              title="对局加载失败"
+              :description="loadError"
+              action-text="重试"
+              compact
+              @action="load"
+            />
+            <StatePanel
+              v-else
+              type="empty"
+              title="还没有对局数据"
+              description="先去「对局录入」上传截图吧"
+              compact
+            />
           </div>
           <div v-for="(row, idx) in rows" :key="row.match_id" class="m-match-card" @click="openDetail(row)">
             <div class="m-match-top">
@@ -206,10 +239,14 @@
       <div v-if="detailLoading" class="drawer-loading">
         <el-skeleton :rows="8" animated />
       </div>
-      <div v-else-if="detailError" class="empty-tip">
-        {{ detailError }}
-        <el-button text type="primary" size="small" @click="retryDetail">重试</el-button>
-      </div>
+      <StatePanel
+        v-else-if="detailError"
+        type="error"
+        title="对局详情加载失败"
+        :description="detailError"
+        action-text="重试"
+        @action="retryDetail"
+      />
       <div v-else-if="detail">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
           <span class="muted" style="font-size: 12px">识别有误可直接改：英雄、位置、战绩、经济、承伤、插眼、胜负，保存后本局评分与排名自动重算</span>
@@ -328,7 +365,14 @@
                 style="width: 100%; max-height: 240px; border-radius: 8px"
                 :preview-src-list="[baseShot]"
                 preview-teleported
-              />
+              >
+                <template #placeholder>
+                  <div class="img-skeleton" style="height: 180px"></div>
+                </template>
+                <template #error>
+                  <div class="img-fallback">截图加载失败</div>
+                </template>
+              </el-image>
               <div v-else-if="!auth.user" class="muted">登录后查看截图</div>
               <div v-else class="muted">无</div>
             </el-col>
@@ -341,7 +385,14 @@
                 style="width: 100%; max-height: 240px; border-radius: 8px"
                 :preview-src-list="[advShot]"
                 preview-teleported
-              />
+              >
+                <template #placeholder>
+                  <div class="img-skeleton" style="height: 180px"></div>
+                </template>
+                <template #error>
+                  <div class="img-fallback">截图加载失败</div>
+                </template>
+              </el-image>
               <div v-else-if="!auth.user" class="muted">登录后查看截图</div>
               <div v-else class="muted">无</div>
             </el-col>
@@ -464,6 +515,7 @@ import { api, db, POSITIONS, fmt, kNumber, parseTags } from '../api'
 import { auth, isAdmin, isSuper, canManageSeason, refreshAuth } from '../auth'
 import { gradeOf } from '../scoring'
 import { useIsMobile } from '../useMobile'
+import StatePanel from '../components/StatePanel.vue'
 
 const emit = defineEmits(['changed'])
 const isMobile = useIsMobile()

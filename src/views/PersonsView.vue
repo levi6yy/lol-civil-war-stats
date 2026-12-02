@@ -60,7 +60,9 @@
                   </el-button>
                 </template>
               </el-table-column>
-              <template #empty><div class="empty-tip">还没有选手，先在上面新建一个</div></template>
+              <template #empty>
+                <StatePanel type="empty" title="还没有选手" description="先在上面新建一个选手，再绑定游戏账号" compact />
+              </template>
             </el-table>
           </div>
         </el-col>
@@ -140,7 +142,9 @@
                   <span style="color: var(--gold)">{{ row.avg_score != null ? fmt(row.avg_score, 1) : '—' }}</span>
                 </template>
               </el-table-column>
-              <template #empty><div class="empty-tip">还没有账号，先录入对局</div></template>
+              <template #empty>
+                <StatePanel type="empty" title="还没有账号" description="先录入对局，系统会按游戏账号自动汇总" compact />
+              </template>
             </el-table>
 
             <div class="muted" style="font-size: 11.5px; margin-top: 10px; line-height: 1.7">
@@ -158,6 +162,7 @@ import { computed, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { db, fmt, ui } from '../api'
 import { useIsMobile } from '../useMobile'
+import StatePanel from '../components/StatePanel.vue'
 
 const emit = defineEmits(['changed'])
 const isMobile = useIsMobile()
