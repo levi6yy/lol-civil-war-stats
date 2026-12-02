@@ -55,7 +55,7 @@
         <el-input v-model="form.password" type="password" show-password placeholder="密码（至少 6 位）" autocomplete="current-password" @keyup.enter="submit" />
         <el-input v-if="tab === 'register'" v-model="form.password2" type="password" show-password placeholder="再输一次密码" />
         <div v-if="tab === 'register'" class="muted" style="font-size: 11.5px">
-          第一个注册的账号会自动成为管理员，之后注册的都是普通用户。
+          第一个注册的账号会成为总管理员，之后自助注册的都是游客（只读）。
         </div>
       </div>
       <template #footer>
@@ -94,7 +94,7 @@ import PersonsView from './views/PersonsView.vue'
 import DataView from './views/DataView.vue'
 import UsersView from './views/UsersView.vue'
 import { db } from './api'
-import { auth, refreshAuth, login, register, logout, changePassword, isAdmin } from './auth'
+import { auth, refreshAuth, login, register, logout, changePassword, isAdmin, isSuper, roleText } from './auth'
 
 const view = ref('matches')
 const dataDir = ref('')
@@ -108,7 +108,7 @@ const submitting = ref(false)
 const form = ref({ username: '', password: '', password2: '' })
 const pwd = ref({ old: '', next: '' })
 
-const roleLabel = computed(() => (auth.role === 'admin' ? '管理员' : '游客'))
+const roleLabel = computed(() => roleText(auth.role))
 
 const menus = computed(() => {
   const all = [
@@ -117,10 +117,14 @@ const menus = computed(() => {
     { key: 'ranking', label: '综合排行榜', icon: 'Trophy' },
     { key: 'players', label: '选手详情', icon: 'User', count: playerCount.value || null },
     { key: 'persons', label: '选手绑定', icon: 'Link', admin: true },
-    { key: 'data', label: '数据管理', icon: 'SetUp' },
-    { key: 'users', label: '用户管理', icon: 'Avatar', admin: true }
+    { key: 'data', label: '数据管理', icon: 'SetUp', superOnly: true },
+    { key: 'users', label: '用户管理', icon: 'Avatar', superOnly: true, webOnly: true }
   ]
-  return all.filter((m) => (m.admin ? isAdmin.value : true))
+  return all.filter((m) => {
+    if (m.webOnly && !auth.server) return false
+    if (m.superOnly) return isSuper.value
+    return m.admin ? isAdmin.value : true
+  })
 })
 
 const views = {
@@ -136,7 +140,7 @@ const currentView = computed(() => views[view.value] || MatchesView)
 
 // 权限变化时把停留在越权页面的人拉回可看页面
 watch(
-  [view, () => auth.role],
+  [view, () => auth.role, () => auth.seasons.join('|')],
   () => {
     if (!menus.value.some((m) => m.key === view.value)) view.value = 'matches'
   },

@@ -43,11 +43,11 @@ async function postJson(url, body) {
   return j
 }
 
-function pickFiles(multiple = true) {
+function pickFiles(multiple = true, accept = 'image/*') {
   return new Promise((resolve) => {
     const input = document.createElement('input')
     input.type = 'file'
-    input.accept = 'image/*'
+    input.accept = accept
     input.multiple = multiple
     input.style.display = 'none'
     document.body.appendChild(input)
@@ -186,16 +186,23 @@ function installWebApi() {
       return { ok: true, path: '浏览器下载：' + filename }
     },
     async backupDb() {
-      const a = document.createElement('a')
-      a.href = '/api/admin/backup'
-      a.download = ''
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      return { ok: true, path: '浏览器下载目录' }
+      const r = await fetch('/api/admin/backup', { credentials: 'same-origin' })
+      if (!r.ok) {
+        let msg = '备份失败'
+        try {
+          const j = await r.json()
+          msg = j.error || msg
+        } catch (_) { /* ignore */ }
+        throw new Error(msg)
+      }
+      const cd = r.headers.get('content-disposition') || ''
+      const m = /filename="([^"]+)"/.exec(cd)
+      const name = m ? m[1] : `civilwar-full-${Date.now()}.tar.gz`
+      downloadBlob(name, await r.blob())
+      return { ok: true, path: '浏览器下载：' + name }
     },
     async restoreDb() {
-      const files = await pickFiles(false)
+      const files = await pickFiles(false, '.tar.gz,.tgz,.db,application/gzip,application/x-sqlite3')
       if (!files.length) return { ok: false }
       const buf = await files[0].arrayBuffer()
       const r = await fetch('/api/admin/restore', {
@@ -206,7 +213,7 @@ function installWebApi() {
       })
       const j = await r.json()
       if (!r.ok || !j.ok) throw new Error(j.error || '恢复失败')
-      return { ok: true, backup: j.backup }
+      return { ok: true, backup: j.backup, autoBackup: j.autoBackup, legacy: !!j.legacy, relogin: !j.legacy }
     },
     authMe: null
   }

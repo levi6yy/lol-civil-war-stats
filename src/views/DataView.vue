@@ -85,14 +85,15 @@
             </div>
           </div>
 
-          <div v-if="isAdmin" class="card">
-            <div class="card-title">备份与恢复</div>
-            <div style="display: flex; gap: 10px">
-              <el-button @click="backup">备份数据库</el-button>
-              <el-button type="danger" plain @click="restore">从备份恢复</el-button>
+          <div v-if="isSuper" class="card">
+            <div class="card-title">完整备份与恢复 <span class="hint">仅总管理员</span></div>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap">
+              <el-button type="primary" @click="backup">下载完整备份（tar.gz）</el-button>
+              <el-button type="danger" plain @click="restore">从完整备份恢复</el-button>
             </div>
-            <div class="muted" style="font-size: 11.5px; margin-top: 10px">
-              恢复前会自动把当前数据库另存一份到数据目录，避免误操作丢数据
+            <div class="muted" style="font-size: 11.5px; margin-top: 10px; line-height: 1.7">
+              完整备份包含：对局数据库、管理员账号与密码哈希、会话密钥、上传的截图、历史截图和赛季信息。<br />
+              恢复会覆盖以上全部内容，并在恢复前自动生成一份当前完整备份；备份内含密码哈希和会话密钥，请妥善保管，不要上传到公开仓库。
             </div>
           </div>
         </el-col>
@@ -338,7 +339,7 @@
 import { computed, onActivated, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, parseTags, fmt } from '../api'
-import { isAdmin } from '../auth'
+import { isAdmin, isSuper } from '../auth'
 import { DIM_LABELS, DIM_ORDER, DIM_METRICS, METRIC_LABELS, POSITIONS, DIM_WEIGHTS, SUB_WEIGHTS, defaultWeightsConfig, gradeOf, SCORE_SCALES, DEFAULT_SCALE } from '../scoring'
 
 defineOptions({ name: 'DataView' })
@@ -615,26 +616,33 @@ async function exportMatches() {
 }
 
 async function backup() {
-  const r = await api.backupDb()
-  if (r?.ok) ElMessage.success('已备份到：' + r.path)
+  try {
+    const r = await api.backupDb()
+    if (r?.ok) ElMessage.success('完整备份完成：' + r.path)
+  } catch (e) {
+    ElMessageBox.alert(String(e.message || e), '备份失败', { type: 'error' })
+  }
 }
 
 async function restore() {
   try {
-    await ElMessageBox.confirm('恢复会覆盖当前所有对局数据（会先自动备份当前库），确定继续？', '恢复数据', {
-      type: 'warning',
-      confirmButtonText: '选择备份文件',
-      cancelButtonText: '取消'
-    })
+    await ElMessageBox.confirm(
+      '恢复会覆盖当前数据库、管理员账号与密码、会话密钥、截图和赛季信息。恢复前会自动生成一份当前完整备份。恢复完成后需要用备份里的账号重新登录，确定继续？',
+      '完整恢复',
+      {
+        type: 'warning',
+        confirmButtonText: '选择备份文件',
+        cancelButtonText: '取消'
+      }
+    )
   } catch (e) {
     return
   }
   try {
     const r = await api.restoreDb()
     if (r?.ok) {
-      ElMessage.success('恢复完成')
-      await loadAll()
-      emit('changed')
+      ElMessage.success('完整恢复完成，页面即将刷新，请用备份里的账号重新登录')
+      setTimeout(() => window.location.reload(), 900)
     }
   } catch (e) {
     ElMessageBox.alert(String(e.message || e), '恢复失败', { type: 'error' })

@@ -34,3 +34,6 @@ tools/_*.js
 
 
 civilwar-*.db
+*.tar.gz
+*.tgz
+civilwar-before-restore-*

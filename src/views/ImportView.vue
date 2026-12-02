@@ -197,10 +197,13 @@
               size="small"
               style="width: 100%"
               clearable
-              :placeholder="seasons.length ? '不记录赛季' : '暂无赛季'"
+              :placeholder="seasonOptions.length ? '选择可管理赛季' : '暂无可用赛季'"
             >
-              <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+              <el-option v-for="s in seasonOptions" :key="s.name" :label="s.name" :value="s.name" />
             </el-select>
+            <div v-if="isAdmin && !isSuper && !seasonOptions.length" class="muted" style="font-size: 10.5px; margin-top: 2px">
+              还没有赛季权限，请到对局列表新建赛季
+            </div>
           </el-col>
           <el-col :span="5">
             <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">补齐工具</div>
@@ -474,6 +477,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, POSITIONS } from '../api'
+import { canManageSeason, isAdmin, isSuper } from '../auth'
 import { buildChampionIndex, championMatches } from '../champion-index'
 import { AI_PROMPT } from '../ai-prompt'
 import { gradeOf } from '../scoring'
@@ -505,6 +509,7 @@ const meta = reactive({
   season: 'default'
 })
 const seasons = ref([])
+const seasonOptions = computed(() => (seasons.value || []).filter((s) => canManageSeason(s.name)))
 const champions = ref([])
 const championOptions = ref([])
 const championQuery = ref('')
@@ -575,8 +580,8 @@ onMounted(async () => {
   championOptions.value = buildChampionIndex(champions.value)
   const sl = (await db('listSeasons')) || []
   seasons.value = sl
-  // 默认选中赛季列表里的第一个（按 season_id 排序），没有赛季时留空由用户自己填
-  const names = sl.map((s) => s.name)
+  // 默认选中当前账号有权限的第一个赛季；没有权限就留空，避免提交时才发现越权
+  const names = sl.filter((s) => canManageSeason(s.name)).map((s) => s.name)
   meta.season = names.length ? names[0] : ''
   suggestions.value = await db('championSuggestions')
   await loadPersonMeta()
@@ -1065,6 +1070,10 @@ async function save() {
   const badId = rows.value.filter((r) => !String(r.player_id || '').trim())
   if (badId.length) {
     ElMessage.warning('有选手 ID 为空，请填写')
+    return
+  }
+  if (!canManageSeason(meta.season || 'default')) {
+    ElMessage.warning('没有当前赛季的管理权限，请选择自己有权管理的赛季')
     return
   }
   saving.value = true

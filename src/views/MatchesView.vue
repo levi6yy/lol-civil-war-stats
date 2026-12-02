@@ -37,6 +37,7 @@
             <el-option v-for="c in champions" :key="c.champion_name" :label="c.champion_name" :value="c.champion_name" />
           </el-select>
           <span style="flex: 1"></span>
+          <el-button v-if="isAdmin" size="small" @click="createSeason"><el-icon><Plus /></el-icon><span>新建赛季</span></el-button>
           <el-button size="small" @click="load"><el-icon><Refresh /></el-icon><span>刷新</span></el-button>
           <el-button v-if="isAdmin" size="small" @click="exportList">导出列表</el-button>
         </div>
@@ -65,20 +66,20 @@
                 v-model="seasonDraft"
                 size="small"
                 filterable
-                allow-create
+                :allow-create="isSuper"
                 default-first-option
                 style="width: 104px"
                 @change="commitSeason(row)"
                 @visible-change="(v) => !v && (editingSeasonId = null)"
               >
-                <el-option v-for="s in seasons" :key="s.name" :label="s.name" :value="s.name" />
+                <el-option v-for="s in seasonOptionsForEdit" :key="s.name" :label="s.name" :value="s.name" />
               </el-select>
               <el-tag
                 v-else
                 size="small"
                 effect="plain"
-                :style="isAdmin ? 'cursor: pointer' : ''"
-                :title="isAdmin ? '点击修改赛季' : ''"
+                :style="canManageSeason(row.season) ? 'cursor: pointer' : ''"
+                :title="canManageSeason(row.season) ? '点击修改赛季' : '没有该赛季的管理权限'"
                 @click="startSeasonEdit(row)"
               >
                 {{ row.season || 'default' }}
@@ -115,7 +116,7 @@
           <el-table-column label="操作" width="132" fixed="right" align="center">
             <template #default="{ row }">
               <el-button size="small" text type="primary" @click="openDetail(row)">详情</el-button>
-              <el-button v-if="isAdmin" size="small" text type="danger" @click="remove(row)">删除</el-button>
+              <el-button v-if="canManageSeason(row.season)" size="small" text type="danger" @click="remove(row)">删除</el-button>
             </template>
           </el-table-column>
           <template #empty><div class="empty-tip">还没有对局数据，先去「对局录入」上传截图吧</div></template>
@@ -128,7 +129,7 @@
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 10px">
           <span class="muted" style="font-size: 12px">识别有误可直接改：英雄、位置、战绩、经济、承伤、插眼、胜负，保存后本局评分与排名自动重算</span>
           <span style="flex: 1"></span>
-          <el-button v-if="isAdmin" size="small" type="primary" plain @click="openEdit">编辑对局</el-button>
+          <el-button v-if="detail && canManageSeason(detail.match.season)" size="small" type="primary" plain @click="openEdit">编辑对局</el-button>
         </div>
         <div class="kpi-row" style="margin-bottom: 14px">
           <div class="kpi">
@@ -369,10 +370,10 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { api, db, POSITIONS, fmt, kNumber, parseTags } from '../api'
-import { isAdmin } from '../auth'
+import { isAdmin, isSuper, canManageSeason, refreshAuth } from '../auth'
 import { gradeOf } from '../scoring'
 
 const emit = defineEmits(['changed'])
@@ -385,6 +386,7 @@ const drawer = ref(false)
 const detail = ref(null)
 const baseShot = ref(null)
 const advShot = ref(null)
+const seasonOptionsForEdit = computed(() => (seasons.value || []).filter((s) => canManageSeason(s.name)))
 
 // 百分比展示：缺数据时显示 —，不拼接多余的 %
 function pct(v, digits = 1) {
@@ -430,6 +432,24 @@ function diffText(v) {
   return `${n > 0 ? '+' : ''}${fmt(n, 1)}`
 }
 
+async function createSeason() {
+  try {
+    const { value } = await ElMessageBox.prompt('输入新赛季名称，创建后你会自动获得该赛季的管理权限', '新建赛季', {
+      inputPlaceholder: '例如：2026 春季赛',
+      inputValidator: (v) => (String(v || '').trim() ? true : '赛季名称不能为空')
+    })
+    const name = String(value).trim()
+    const res = await db('addSeason', name)
+    if (res?.ok === false) throw new Error(res.error || '创建失败')
+    ElMessage.success(`赛季「${name}」已创建`)
+    seasons.value = (await db('listSeasons')) || []
+    await refreshAuth()
+  } catch (e) {
+    if (e === 'cancel' || e === 'close') return
+    ElMessage.error('创建赛季失败：' + (e?.message || e))
+  }
+}
+
 async function load() {
   const res = await db('listMatches', {
     keyword: filters.keyword || undefined,
@@ -461,6 +481,10 @@ const seasonDraft = ref('')
 
 function startSeasonEdit(row) {
   if (!isAdmin.value) return
+  if (!canManageSeason(row.season)) {
+    ElMessage.warning(`没有赛季「${row.season || 'default'}」的管理权限`)
+    return
+  }
   editingSeasonId.value = row.match_id
   seasonDraft.value = row.season || 'default'
 }
@@ -488,6 +512,10 @@ const saving = ref(false)
 
 function openEdit() {
   if (!detail.value) return
+  if (!canManageSeason(detail.value.match.season)) {
+    ElMessage.warning('没有该赛季的管理权限')
+    return
+  }
   const m = detail.value.match
   editMeta.value = {
     match_time: m.match_time || '',

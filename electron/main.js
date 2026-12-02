@@ -16,6 +16,7 @@ const DATA_DIR =
 const SHOT_DIR = path.join(DATA_DIR, 'screenshots')
 
 const db = require('./db')
+const backup = require('./backup')
 const { parseScreenshot, mergeParsed, collectMissingCells, applyCellResults } = require('./parser')
 const { parseText } = require('./text-parser')
 
@@ -360,34 +361,35 @@ function registerIpc() {
 
   ipcMain.handle('data:backup', async () => {
     const r = await dialog.showSaveDialog(win, {
-      title: '备份数据',
-      defaultPath: path.join(app.getPath('documents'), `内战助手备份-${Date.now()}.db`),
-      filters: [{ name: '数据库备份', extensions: ['db'] }]
+      title: '完整备份数据',
+      defaultPath: path.join(app.getPath('documents'), `内战助手完整备份-${backup.stamp()}.tar.gz`),
+      filters: [{ name: '完整备份', extensions: ['tar.gz', 'tgz'] }]
     })
     if (r.canceled || !r.filePath) return { ok: false }
-    db.save()
-    fs.copyFileSync(path.join(DATA_DIR, 'civilwar.db'), r.filePath)
+    await backup.createDesktopBackup({ dataDir: DATA_DIR, shotDir: SHOT_DIR, db, outFile: r.filePath })
     return { ok: true, path: r.filePath }
   })
 
   ipcMain.handle('data:restore', async () => {
     const r = await dialog.showOpenDialog(win, {
       title: '恢复数据（会覆盖当前数据）',
-      filters: [{ name: '数据库备份', extensions: ['db'] }],
+      filters: [{ name: '完整备份或旧数据库', extensions: ['tar.gz', 'tgz', 'db'] }],
       properties: ['openFile']
     })
     if (r.canceled || !r.filePaths.length) return { ok: false }
-    const buf = fs.readFileSync(r.filePaths[0])
-    if (buf.slice(0, 15).toString() !== 'SQLite format 3') {
-      throw new Error('不是有效的数据库备份文件')
+    const file = r.filePaths[0]
+    const buf = fs.readFileSync(file)
+    // 兼容旧的单库 .db 备份
+    if (buf.length >= 100 && buf.slice(0, 15).toString('latin1') === 'SQLite format 3') {
+      const auto = path.join(DATA_DIR, `civilwar-before-restore-${Date.now()}.db`)
+      if (fs.existsSync(path.join(DATA_DIR, 'civilwar.db'))) {
+        fs.copyFileSync(path.join(DATA_DIR, 'civilwar.db'), auto)
+      }
+      db.replaceDbFromBuffer(buf)
+      return { ok: true, legacy: true, autoBackup: auto }
     }
-    // 先备份当前库
-    const auto = path.join(DATA_DIR, `civilwar-before-restore-${Date.now()}.db`)
-    if (fs.existsSync(path.join(DATA_DIR, 'civilwar.db'))) {
-      fs.copyFileSync(path.join(DATA_DIR, 'civilwar.db'), auto)
-    }
-    db.replaceDbFromBuffer(buf)
-    return { ok: true, autoBackup: auto }
+    const result = await backup.restoreDesktopBackup({ archiveFile: file, dataDir: DATA_DIR, shotDir: SHOT_DIR, db })
+    return { ...result, legacy: false }
   })
 }
 

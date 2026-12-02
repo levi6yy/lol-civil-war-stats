@@ -1,6 +1,6 @@
 {
   "name": "lol-civil-war-stats",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "英雄联盟内战战绩统计系统",
   "author": "levi6yy",
   "private": true,
@@ -22,6 +22,7 @@
     "element-plus": "^2.9.1",
     "pinyin-pro": "^3.29.5",
     "sql.js": "^1.12.0",
+    "tar": "^7.5.24",
     "vue": "^3.5.13"
   },
   "devDependencies": {

@@ -36,6 +36,51 @@ function persist() {
   fs.renameSync(tmp, usersFile)
 }
 
+function normalizeRole(role) {
+  if (role === 'super_admin') return 'super_admin'
+  if (role === 'admin') return 'admin'
+  return 'guest'
+}
+
+function normalizeSeasons(value) {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.map((v) => String(v || '').trim()).filter(Boolean))].slice(0, 200)
+}
+
+function superUsers() {
+  return users.filter((u) => normalizeRole(u.role) === 'super_admin')
+}
+
+// 只保留一个总管理员；历史 admin 里优先把 levi6y 提升为总管理员
+function ensureSingleSuper() {
+  let supers = superUsers()
+  if (supers.length > 1) {
+    const keep = supers.find((u) => String(u.username).toLowerCase() === 'levi6y') || supers[0]
+    for (const u of supers) {
+      if (u !== keep) u.role = 'admin'
+    }
+    supers = [keep]
+  }
+  if (!supers.length) {
+    const preferred =
+      users.find(
+        (u) => String(u.username).toLowerCase() === 'levi6y' && normalizeRole(u.role) === 'admin'
+      ) || users.find((u) => normalizeRole(u.role) === 'admin')
+    if (preferred) {
+      preferred.role = 'super_admin'
+      preferred.seasons = []
+    }
+  }
+}
+
+function normalizeUsers() {
+  for (const u of users) {
+    u.role = normalizeRole(u.role)
+    u.seasons = u.role === 'admin' ? normalizeSeasons(u.seasons) : []
+  }
+  ensureSingleSuper()
+}
+
 function init(dir) {
   dataDir = dir
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true })
@@ -50,16 +95,24 @@ function init(dir) {
     }
   } else {
     users = []
-    persist()
   }
+  normalizeUsers()
+  persist()
   return { count: users.length }
 }
 
 function publicUser(u) {
   if (!u) return null
-  // 只有两级：admin（管理员）与 guest（游客/普通用户）；历史数据里的 user 统一按 guest 处理
-  const role = u.role === 'admin' ? 'admin' : 'guest'
-  return { id: u.id, username: u.username, role, created_at: u.created_at, last_login: u.last_login || null }
+  const role = normalizeRole(u.role)
+  return {
+    id: u.id,
+    username: u.username,
+    role,
+    is_super: role === 'super_admin',
+    seasons: role === 'admin' ? normalizeSeasons(u.seasons) : [],
+    created_at: u.created_at,
+    last_login: u.last_login || null
+  }
 }
 
 function findByName(name) {
@@ -71,18 +124,23 @@ function findById(id) {
   return users.find((u) => u.id === id) || null
 }
 
-function createUser(username, password, role = 'admin') {
+function createUser(username, password, role = 'guest', seasons = []) {
   const name = String(username || '').trim()
   if (name.length < 2 || name.length > 20) throw new Error('用户名需 2~20 个字符')
   if (!/^[\w\u4e00-\u9fa5.-]+$/.test(name)) throw new Error('用户名只能包含中英文、数字、下划线、点、横线')
   if (String(password || '').length < 6) throw new Error('密码至少 6 位')
   if (findByName(name)) throw new Error('用户名已存在')
-  if (role !== 'guest') role = 'admin'
+
+  const normalized = normalizeRole(role)
+  if (normalized === 'super_admin' && superUsers().length > 0) {
+    throw new Error('只能有一个总管理员')
+  }
   const salt = crypto.randomBytes(16).toString('hex')
   const u = {
     id: crypto.randomUUID(),
     username: name,
-    role,
+    role: normalized,
+    seasons: normalized === 'admin' ? normalizeSeasons(seasons) : [],
     salt,
     hash: scrypt(password, salt),
     created_at: new Date().toISOString()
@@ -111,28 +169,67 @@ function setPassword(id, password) {
   return publicUser(u)
 }
 
-function setRole(id, role) {
-  if (!['guest', 'admin'].includes(role)) throw new Error('角色只能是 admin 或 guest')
+function setPermissions(id, { role, seasons } = {}) {
   const u = findById(id)
   if (!u) throw new Error('用户不存在')
-  // 至少保留一个管理员
-  if (u.role === 'admin' && role !== 'admin' && users.filter((x) => x.role === 'admin').length <= 1) {
-    throw new Error('至少要保留一个管理员')
+  const nextRole = normalizeRole(role)
+  if (nextRole === 'super_admin' && normalizeRole(u.role) !== 'super_admin') {
+    throw new Error('只能有一个总管理员')
   }
-  u.role = role === 'admin' ? 'admin' : 'guest'
+  if (normalizeRole(u.role) === 'super_admin' && nextRole !== 'super_admin') {
+    throw new Error('不能降级总管理员')
+  }
+  u.role = nextRole
+  u.seasons = nextRole === 'admin' ? normalizeSeasons(seasons) : []
   persist()
   return publicUser(u)
+}
+
+function setRole(id, role) {
+  const u = findById(id)
+  if (!u) throw new Error('用户不存在')
+  return setPermissions(id, {
+    role,
+    seasons: role === 'admin' ? u.seasons || [] : []
+  })
 }
 
 function removeUser(id) {
   const u = findById(id)
   if (!u) throw new Error('用户不存在')
-  if (u.role === 'admin' && users.filter((x) => x.role === 'admin').length <= 1) {
-    throw new Error('至少要保留一个管理员')
+  if (normalizeRole(u.role) === 'super_admin') {
+    throw new Error('不能删除总管理员')
   }
   users = users.filter((x) => x.id !== id)
   persist()
   return { ok: true }
+}
+
+function addSeasonPermission(id, season) {
+  const u = findById(id)
+  if (!u) throw new Error('用户不存在')
+  if (normalizeRole(u.role) === 'super_admin') return publicUser(u)
+  if (normalizeRole(u.role) !== 'admin') throw new Error('只有管理员可以分配赛季')
+  const name = String(season || '').trim()
+  if (!name) throw new Error('赛季名称不能为空')
+  u.seasons = normalizeSeasons([...(u.seasons || []), name])
+  persist()
+  return publicUser(u)
+}
+
+function removeSeasonFromAll(season) {
+  const name = String(season || '').trim()
+  if (!name) return
+  let changed = false
+  for (const u of users) {
+    if (normalizeRole(u.role) !== 'admin') continue
+    const next = (u.seasons || []).filter((s) => s !== name)
+    if (next.length !== (u.seasons || []).length) {
+      u.seasons = next
+      changed = true
+    }
+  }
+  if (changed) persist()
 }
 
 function list() {
@@ -141,6 +238,10 @@ function list() {
 
 function count() {
   return users.length
+}
+
+function reload() {
+  return init(dataDir)
 }
 
 // ---------- Cookie 会话（无状态签名，重启后仍有效）----------
@@ -193,10 +294,14 @@ function cookieName() {
 
 module.exports = {
   init,
+  reload,
   createUser,
   verify,
   setPassword,
   setRole,
+  setPermissions,
+  addSeasonPermission,
+  removeSeasonFromAll,
   removeUser,
   list,
   count,

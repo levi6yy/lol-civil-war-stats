@@ -1,10 +1,11 @@
-// 登录态：网页版由服务端 Cookie 维持，桌面版恒为管理员
+// 登录态：网页版由服务端 Cookie 维持，桌面版恒为总管理员
 import { computed, reactive } from 'vue'
 
 const state = reactive({
   ready: false,
-  user: null, // { id, username, role }
+  user: null, // { id, username, role, is_super, seasons }
   role: 'guest',
+  seasons: [],
   canRegister: false,
   server: false,
   dataDir: ''
@@ -12,9 +13,24 @@ const state = reactive({
 
 export const auth = state
 
-export const isAdmin = computed(() => state.role === 'admin')
-export const isUser = computed(() => state.role === 'user' || state.role === 'admin')
+export const isSuper = computed(() => state.role === 'super_admin')
+export const isAdmin = computed(() => state.role === 'admin' || state.role === 'super_admin')
+export const isUser = computed(() => state.role === 'user' || state.role === 'admin' || state.role === 'super_admin')
 export const isGuest = computed(() => state.role === 'guest')
+
+export function canManageSeason(season) {
+  if (state.role === 'super_admin') return true
+  if (state.role !== 'admin') return false
+  const name = String(season || '').trim() || 'default'
+  return Array.isArray(state.seasons) && state.seasons.includes(name)
+}
+
+export function roleText(role = state.role) {
+  if (role === 'super_admin') return '总管理员'
+  if (role === 'admin') return '管理员'
+  if (role === 'user') return '普通用户'
+  return '游客'
+}
 
 export async function refreshAuth() {
   try {
@@ -22,6 +38,7 @@ export async function refreshAuth() {
       const r = await window.api.authMe()
       state.user = r.user
       state.role = r.role || (r.user ? r.user.role : 'guest')
+      state.seasons = (r.user && r.user.seasons) || []
       state.canRegister = !!r.can_register
       state.server = true
       return
@@ -31,12 +48,14 @@ export async function refreshAuth() {
     const j = await r.json()
     state.user = j.user
     state.role = j.role || 'guest'
+    state.seasons = (j.user && j.user.seasons) || []
     state.canRegister = !!j.can_register
     state.server = true
   } catch (e) {
-    // 桌面版（Electron）没有登录概念，直接当管理员
-    state.user = { username: '本机用户', role: 'admin' }
-    state.role = 'admin'
+    // 桌面版（Electron）没有登录概念，直接当总管理员
+    state.user = { username: '本机用户', role: 'super_admin', is_super: true, seasons: [] }
+    state.role = 'super_admin'
+    state.seasons = []
     state.server = false
   } finally {
     state.ready = true

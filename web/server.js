@@ -15,6 +15,7 @@ process.env.CIVILWAR_DATA_DIR = DATA_DIR
 
 const auth = require('./auth')
 const perms = require('./permissions')
+const backup = require('./backup')
 const db = require('../electron/db')
 const { parseScreenshot, mergeParsed, collectMissingCells, applyCellResults } = require('../electron/parser')
 const { parseText } = require('../electron/text-parser')
@@ -53,7 +54,7 @@ function readBody(req, limit = 32 * 1024 * 1024) {
     req.on('data', (c) => {
       size += c.length
       if (size > limit) {
-        reject(new Error('请求体过大（上限 32MB）'))
+        reject(new Error(`请求体过大（上限 ${Math.round(limit / 1024 / 1024)}MB）`))
         req.destroy()
         return
       }
@@ -219,14 +220,59 @@ function uploadPath(id) {
 function makeRoleChecker(req) {
   const user = auth.userFromRequest(req)
   const role = user ? user.role : 'guest'
-  return { user, role, allow: (action) => perms.can(role, action) }
+  return {
+    user,
+    role,
+    isSuper: role === 'super_admin',
+    isAdmin: role === 'admin' || role === 'super_admin',
+    seasons: (user && user.seasons) || [],
+    allow: (action) => perms.can(user, action),
+    canSeason: (season) => perms.canManageSeason(user, season)
+  }
+}
+
+function matchIdOf(payload) {
+  if (payload && typeof payload === 'object') return payload.matchId ?? payload.match_id
+  return payload
+}
+
+// 一次写操作涉及的赛季：编辑/删除/换赛季要同时校验原赛季与目标赛季
+function seasonTargetsOf(action, payload) {
+  if (action === 'saveMatch') {
+    const p = payload && typeof payload === 'object' ? payload : {}
+    return [String(p.season || 'default').trim() || 'default']
+  }
+  if (action === 'saveMatchEdit') {
+    const p = payload && typeof payload === 'object' ? payload : {}
+    const old = db.getMatch(matchIdOf(p))
+    const oldSeason = old?.match?.season || 'default'
+    const next = p.match && p.match.season != null ? String(p.match.season).trim() || 'default' : oldSeason
+    return [oldSeason, next]
+  }
+  if (action === 'deleteMatch') {
+    const old = db.getMatch(matchIdOf(payload))
+    return [old?.match?.season || 'default']
+  }
+  if (action === 'updateMatchSeason') {
+    const p = payload && typeof payload === 'object' ? payload : {}
+    const old = db.getMatch(matchIdOf(p))
+    const next = String(p.season || 'default').trim() || 'default'
+    return [old?.match?.season || 'default', next]
+  }
+  return []
 }
 
 async function handleAuth(req, res, url) {
   const p = url.pathname
   if (p === '/api/auth/me') {
     const user = auth.userFromRequest(req)
-    return json(res, 200, { ok: true, user, role: user ? user.role : 'guest', can_register: auth.count() === 0 || process.env.ALLOW_REGISTER === '1' })
+    return json(res, 200, {
+      ok: true,
+      user,
+      role: user ? user.role : 'guest',
+      is_super: !!(user && user.is_super),
+      can_register: auth.count() === 0 || process.env.ALLOW_REGISTER === '1'
+    })
   }
   if (p === '/api/auth/login') {
     const { username, password } = await readJson(req)
@@ -240,8 +286,9 @@ async function handleAuth(req, res, url) {
       return json(res, 403, { ok: false, error: '当前已关闭自助注册，请联系管理员开账号' })
     }
     const { username, password } = await readJson(req)
-    // 账号即管理员：第一个注册的人自动成为管理员，之后要 ALLOW_REGISTER=1 才允许自助注册
-    const user = auth.createUser(username, password, 'admin')
+    // 第一个账号是总管理员；之后自助注册只给游客，管理员由总管理员在用户管理里创建
+    const role = auth.count() === 0 ? 'super_admin' : 'guest'
+    const user = auth.createUser(username, password, role)
     const full = auth.verify(username, password)
     res.setHeader('Set-Cookie', auth.issueCookie(full || user))
     return json(res, 200, { ok: true, user: full || user })
@@ -262,14 +309,20 @@ async function handleAuth(req, res, url) {
 }
 
 async function handleAdmin(req, res, url, ctx) {
-  if (!ctx.user || ctx.user.role !== 'admin') return json(res, 403, { ok: false, error: '需要管理员权限' })
+  if (!ctx.user || !ctx.isSuper) return json(res, 403, { ok: false, error: '需要总管理员权限' })
   const p = url.pathname
   if (p === '/api/admin/users' && req.method === 'GET') {
     return json(res, 200, { ok: true, users: auth.list() })
   }
   if (p === '/api/admin/users' && req.method === 'POST') {
     const b = await readJson(req)
-    const user = auth.createUser(b.username, b.password, b.role || 'user')
+    const role = b.role === 'guest' ? 'guest' : 'admin'
+    const user = auth.createUser(b.username, b.password, role, b.seasons || [])
+    return json(res, 200, { ok: true, user })
+  }
+  if (p === '/api/admin/users/permissions') {
+    const b = await readJson(req)
+    const user = auth.setPermissions(b.id, { role: b.role || 'admin', seasons: b.seasons || [] })
     return json(res, 200, { ok: true, user })
   }
   if (p === '/api/admin/users/role') {
@@ -286,26 +339,54 @@ async function handleAdmin(req, res, url, ctx) {
     return json(res, 200, auth.removeUser(b.id))
   }
   if (p === '/api/admin/backup') {
-    const file = path.join(DATA_DIR, 'civilwar.db')
-    if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: '还没有数据库文件' })
-    const stamp = new Date().toISOString().slice(0, 10)
-    res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Disposition': `attachment; filename="civilwar-${stamp}.db"`,
-      'Content-Length': fs.statSync(file).size
-    })
-    return fs.createReadStream(file).pipe(res)
+    const name = `civilwar-full-${backup.stamp()}.tar.gz`
+    const file = path.join(DATA_DIR, `.backup-${Date.now()}.tar.gz`)
+    try {
+      await backup.createFullBackup({ dataDir: DATA_DIR, rootDir: ROOT, db, outFile: file })
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${name}"`,
+        'Content-Length': fs.statSync(file).size,
+        'Cache-Control': 'no-store'
+      })
+      const stream = fs.createReadStream(file)
+      const cleanup = () => {
+        try {
+          fs.unlinkSync(file)
+        } catch (_) { /* ignore */ }
+      }
+      res.on('finish', cleanup)
+      res.on('close', cleanup)
+      return stream.pipe(res)
+    } catch (e) {
+      try {
+        if (fs.existsSync(file)) fs.unlinkSync(file)
+      } catch (_) { /* ignore */ }
+      return json(res, 500, { ok: false, error: '完整备份失败：' + (e.message || e) })
+    }
   }
   if (p === '/api/admin/restore') {
-    const buf = await readBody(req)
-    if (buf.length < 100 || buf.slice(0, 15).toString('latin1') !== 'SQLite format 3') {
-      return json(res, 400, { ok: false, error: '这不是 SQLite 数据库文件' })
+    const buf = await readBody(req, 512 * 1024 * 1024)
+    // 兼容旧的“只恢复数据库”备份
+    if (buf.length >= 100 && buf.slice(0, 15).toString('latin1') === 'SQLite format 3') {
+      const auto = path.join(DATA_DIR, `civilwar-before-restore-${Date.now()}.db`)
+      const cur = path.join(DATA_DIR, 'civilwar.db')
+      if (fs.existsSync(cur)) fs.copyFileSync(cur, auto)
+      db.replaceDbFromBuffer(buf)
+      return json(res, 200, { ok: true, legacy: true, backup: path.basename(auto) })
     }
-    const backup = path.join(DATA_DIR, `civilwar-before-restore-${Date.now()}.db`)
-    const cur = path.join(DATA_DIR, 'civilwar.db')
-    if (fs.existsSync(cur)) fs.copyFileSync(cur, backup)
-    db.replaceDbFromBuffer(buf)
-    return json(res, 200, { ok: true, backup: path.basename(backup) })
+    const tmp = path.join(DATA_DIR, `.restore-${Date.now()}.tar.gz`)
+    try {
+      fs.writeFileSync(tmp, buf)
+      const result = await backup.restoreFullBackup({ archiveFile: tmp, dataDir: DATA_DIR, rootDir: ROOT, db, auth })
+      return json(res, 200, { ok: true, ...result, relogin: true })
+    } catch (e) {
+      return json(res, 400, { ok: false, error: '完整恢复失败：' + (e.message || e) })
+    } finally {
+      try {
+        if (fs.existsSync(tmp)) fs.unlinkSync(tmp)
+      } catch (_) { /* ignore */ }
+    }
   }
   return json(res, 404, { ok: false, error: '未知的管理接口' })
 }
@@ -450,11 +531,47 @@ const server = http.createServer(async (req, res) => {
         const need = perms.ACTION_ROLE[action]
         return json(res, 403, {
           ok: false,
-          error: need === 'admin' ? '该操作需要管理员权限' : '请先登录后使用该功能'
+          error: need === 'super_admin' ? '该操作需要总管理员权限' : '该操作需要管理员权限'
         })
       }
       const payload = req.method === 'POST' ? await readJson(req) : {}
+
+      // 赛季内写操作：服务端强制校验白名单，不能只靠前端隐藏按钮
+      if (perms.isSeasonAction(action)) {
+        const targets = seasonTargetsOf(action, payload)
+        const denied = targets.find((s) => !ctx.canSeason(s))
+        if (denied) {
+          return json(res, 403, { ok: false, error: `没有赛季「${denied}」的管理权限` })
+        }
+      }
+
+      if (action === 'addSeason') {
+        const name = String((typeof payload === 'string' ? payload : payload && payload.name) || '').trim()
+        if (!name) return json(res, 400, { ok: false, error: '赛季名称不能为空' })
+        const existed = (await db.listSeasons()).some((s) => String(s.name).trim() === name)
+        if (existed && !ctx.isSuper) {
+          return json(res, 400, { ok: false, error: '赛季已存在，请联系总管理员分配权限' })
+        }
+        const result = await db.addSeason(name)
+        if (!ctx.isSuper) {
+          // 创建成功即拥有该赛季；失败则回滚这个空赛季，避免建了却无法管理
+          try {
+            auth.addSeasonPermission(ctx.user.id, name)
+          } catch (e) {
+            try {
+              await db.deleteSeason(name)
+            } catch (_) { /* ignore */ }
+            return json(res, 500, { ok: false, error: '赛季创建后授权失败：' + (e.message || e) })
+          }
+        }
+        return json(res, 200, { ok: true, data: result, season: name, seasons: (auth.userFromRequest(req) || {}).seasons || [] })
+      }
+
       const result = await db[action](payload)
+      if (action === 'deleteSeason') {
+        const name = String((typeof payload === 'string' ? payload : payload && payload.name) || '').trim()
+        if (name) auth.removeSeasonFromAll(name)
+      }
       return json(res, 200, { ok: true, data: result })
     }
 
@@ -489,12 +606,12 @@ async function main() {
   }
   await db.init(DATA_DIR)
   const um = auth.init(DATA_DIR)
-  // 环境变量初始化管理员（可选）
+  // 环境变量初始化总管理员（可选）
   if (process.env.ADMIN_USER && process.env.ADMIN_PASS && um.count === 0) {
-    auth.createUser(process.env.ADMIN_USER, process.env.ADMIN_PASS, 'admin')
-    console.log('已按环境变量创建管理员：', process.env.ADMIN_USER)
+    auth.createUser(process.env.ADMIN_USER, process.env.ADMIN_PASS, 'super_admin')
+    console.log('已按环境变量创建总管理员：', process.env.ADMIN_USER)
   }
-  console.log(`账号数：${auth.count()}（第一个注册的用户会自动成为管理员）`)
+  console.log(`账号数：${auth.count()}（第一个注册的用户会自动成为总管理员）`)
   server.listen(PORT, () => {
     console.log(`内战助手 · 网页版已启动：http://127.0.0.1:${PORT}`)
     console.log('数据目录：', DATA_DIR)
