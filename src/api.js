@@ -27,6 +27,12 @@ function csvText(headers, rows) {
 }
 
 // 恢复上传走 XHR，才能拿到真实的上传字节进度；fetch 目前不暴露 upload progress。
+function canceledError() {
+  const e = new Error('下载已取消')
+  e.name = 'AbortError'
+  return e
+}
+
 function postBinaryWithProgress(url, body, onProgress = () => {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
@@ -325,9 +331,10 @@ function installWebApi() {
       downloadBlob(filename, blob)
       return { ok: true, path: '浏览器下载：' + filename }
     },
-    async backupDb(onProgress = () => {}) {
+    async backupDb(onProgress = () => {}, signal = null) {
+      if (signal?.aborted) throw canceledError()
       onProgress({ phase: 'server', percent: 8, message: '服务器正在打包数据库、账号、截图和赛季信息…' })
-      const r = await fetch('/api/admin/backup', { credentials: 'same-origin' })
+      const r = await fetch('/api/admin/backup', { credentials: 'same-origin', signal })
       if (!r.ok) {
         let msg = '备份失败'
         try {
@@ -336,6 +343,7 @@ function installWebApi() {
         } catch (_) { /* ignore */ }
         throw new Error(msg)
       }
+      if (signal?.aborted) throw canceledError()
       const cd = r.headers.get('content-disposition') || ''
       const m = /filename="([^"]+)"/.exec(cd)
       const name = m ? m[1] : `civilwar-full-${Date.now()}.tar.gz`
@@ -346,6 +354,12 @@ function installWebApi() {
         const chunks = []
         let received = 0
         while (true) {
+          if (signal?.aborted) {
+            try {
+              await reader.cancel()
+            } catch (_) { /* ignore */ }
+            throw canceledError()
+          }
           const { done, value } = await reader.read()
           if (done) break
           chunks.push(value)
@@ -366,6 +380,7 @@ function installWebApi() {
         onProgress({ phase: 'download', percent: 60, message: '正在下载完整备份…' })
         blob = await r.blob()
       }
+      if (signal?.aborted) throw canceledError()
       onProgress({ phase: 'done', percent: 100, message: '备份已生成，正在交给浏览器保存…' })
       downloadBlob(name, blob)
       return { ok: true, path: '浏览器下载：' + name }

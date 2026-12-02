@@ -348,6 +348,12 @@
         <div class="task-warning">
           <strong>不要关闭页面</strong>：{{ task.warning }}
         </div>
+        <div v-if="task.cancellable && !task.error" class="task-cancel-row">
+          <span>取消只会停止本次下载，不会修改现有数据。</span>
+          <el-button size="small" type="danger" plain :loading="task.cancelling" @click="cancelBackup">
+            {{ task.cancelling ? '正在取消…' : '取消下载' }}
+          </el-button>
+        </div>
         <div v-if="task.error" class="task-result">{{ task.error }}</div>
         <div v-if="task.error" style="margin-top: 12px; text-align: right">
           <el-button size="small" @click="closeTask">关闭</el-button>
@@ -390,6 +396,9 @@ const recalibrating = ref(false)
 // 长任务统一进度：备份 / 恢复 / 重新标定共用一层遮罩，明确阶段和“不要关闭页面”
 const task = reactive({
   visible: false,
+  kind: '',
+  cancellable: false,
+  cancelling: false,
   title: '',
   stage: '',
   percent: 0,
@@ -398,6 +407,7 @@ const task = reactive({
   error: ''
 })
 let taskTicker = null
+let backupAbort = null
 
 function stopTaskTicker() {
   if (taskTicker) {
@@ -406,10 +416,13 @@ function stopTaskTicker() {
   }
 }
 
-function beginTask(title, warning) {
+function beginTask(kind, title, warning) {
   stopTaskTicker()
   Object.assign(task, {
     visible: true,
+    kind,
+    cancellable: kind === 'backup' && api.web === true,
+    cancelling: false,
     title,
     stage: '准备中…',
     percent: 3,
@@ -432,20 +445,39 @@ function updateTaskProgress(p = {}) {
 
 function finishTask(message) {
   stopTaskTicker()
+  task.cancellable = false
+  task.cancelling = false
   task.percent = 100
   task.stage = message || '已完成'
 }
 
 function failTask(title, e) {
   stopTaskTicker()
+  task.cancellable = false
+  task.cancelling = false
   task.title = title
+  task.stage = '任务已停止，未完成'
   task.error = String(e?.message || e || '未知错误')
 }
 
 function closeTask() {
   stopTaskTicker()
   task.visible = false
+  task.kind = ''
+  task.cancellable = false
+  task.cancelling = false
   task.error = ''
+}
+
+function cancelBackup() {
+  if (!task.cancellable || task.cancelling || task.error) return
+  task.cancelling = true
+  task.stage = '正在停止下载…'
+  if (backupAbort) backupAbort.abort()
+}
+
+function isCanceledError(e) {
+  return e?.name === 'AbortError' || /下载已取消|取消/.test(String(e?.message || ''))
 }
 
 function fmtSize(n) {
@@ -563,6 +595,7 @@ function resetTuning() {
 
 async function recalibrate() {
   beginTask(
+    'recalibrate',
     '正在重新标定并重算全部对局',
     '标定会按位置重算分位阈值和评分，数据量越大耗时越长；期间不要刷新页面或重复点击标定。'
   )
@@ -726,17 +759,26 @@ async function exportMatches() {
 }
 
 async function backup() {
+  backupAbort = new AbortController()
   beginTask(
+    'backup',
     '正在生成完整备份',
     '打包期间服务器会读取数据库、账号、截图和赛季信息，耗时取决于数据量；期间不要重复点击备份。'
   )
   try {
-    const r = await api.backupDb((p) => updateTaskProgress(p))
+    const r = await api.backupDb((p) => updateTaskProgress(p), backupAbort.signal)
     finishTask('备份完成，浏览器正在保存文件…')
     if (r?.ok) ElMessage.success('完整备份完成：' + r.path)
     setTimeout(closeTask, 700)
   } catch (e) {
-    failTask('备份失败', e)
+    if (backupAbort?.signal.aborted || isCanceledError(e)) {
+      closeTask()
+      ElMessage.info('已取消下载完整备份')
+    } else {
+      failTask('备份失败', e)
+    }
+  } finally {
+    backupAbort = null
   }
 }
 
@@ -755,6 +797,7 @@ async function restore() {
     return
   }
   beginTask(
+    'restore',
     '正在从完整备份恢复',
     '恢复期间服务器会覆盖数据库和截图，请不要刷新、关闭页面或再次点击恢复；完成后页面会自动刷新并需要重新登录。'
   )

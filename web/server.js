@@ -594,27 +594,45 @@ async function handleAdmin(req, res, url, ctx) {
   if (p === '/api/admin/backup') {
     const name = `civilwar-full-${backup.stamp()}.tar.gz`
     const file = path.join(DATA_DIR, `.backup-${Date.now()}.tar.gz`)
+    let clientGone = false
+    let streaming = false
+    const cleanup = () => {
+      try {
+        fs.unlinkSync(file)
+      } catch (_) { /* ignore */ }
+    }
+    res.on('finish', cleanup)
+    res.on('close', () => {
+      if (!res.writableEnded) clientGone = true
+      if (streaming) cleanup()
+    })
+    req.on('aborted', () => {
+      clientGone = true
+    })
     try {
       await backup.createFullBackup({ dataDir: DATA_DIR, rootDir: ROOT, db, outFile: file })
+      // 用户在“服务器打包”阶段就取消时，打包结束后直接清理，不再开始传输
+      if (clientGone || res.destroyed) {
+        cleanup()
+        return
+      }
       res.writeHead(200, {
         'Content-Type': 'application/gzip',
         'Content-Disposition': `attachment; filename="${name}"`,
         'Content-Length': fs.statSync(file).size,
         'Cache-Control': 'no-store'
       })
-      const stream = fs.createReadStream(file)
-      const cleanup = () => {
-        try {
-          fs.unlinkSync(file)
-        } catch (_) { /* ignore */ }
+      streaming = true
+      if (clientGone || res.destroyed) {
+        cleanup()
+        return
       }
-      res.on('finish', cleanup)
-      res.on('close', cleanup)
+      const stream = fs.createReadStream(file)
+      stream.on('error', cleanup)
       return stream.pipe(res)
     } catch (e) {
-      try {
-        if (fs.existsSync(file)) fs.unlinkSync(file)
-      } catch (_) { /* ignore */ }
+      cleanup()
+      if (clientGone || res.destroyed) return
       return json(res, 500, { ok: false, error: '完整备份失败：' + (e.message || e) })
     }
   }

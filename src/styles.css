@@ -1167,6 +1167,26 @@ body {
 .task-warning strong {
   color: #ffd166;
 }
+.task-cancel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.task-cancel-row .el-button {
+  flex: 0 0 auto;
+}
+@media (max-width: 480px) {
+  .task-cancel-row {
+    align-items: flex-end;
+    flex-direction: column;
+    text-align: right;
+  }
+}
 .task-result {
   margin-top: 13px;
   padding: 9px 11px;
