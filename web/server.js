@@ -1,4 +1,4 @@
-// 内战助手 · 网页版服务端（零第三方依赖，Node >= 18）
+// 内战助手 · 网页版服务端（Node >= 18）
 // 启动：node web/server.js  环境变量：PORT / DATA_DIR / OCR_PYTHON / ALLOW_REGISTER / ADMIN_USER / ADMIN_PASS
 const http = require('http')
 const fs = require('fs')
