@@ -176,6 +176,7 @@ npm run web:dev    # Vite 5173 + API 8080
 ### 8. 部署 / 运维约束
 - 生产环境 Windows：项目 `D:\lol-civil-war-stats`；Node `C:\Program Files\nodejs\node.exe`；Python OCR 运行时 `C:\Program Files\lol-civil-war-stats\resources\python\python.exe`；服务经计划任务 `CivilWarStats-Server`（SYSTEM，开机启动）→ `start-web.ps1` 守护。
 - **重启后端**：结束占用 8080 的 `node.exe`，`start-web.ps1` 约 5 秒内自动拉起。SYSTEM 进程需要管理员权限；当前维护终端默认非提权，`Stop-Process` 会静默失败，需用 `Start-Process ... -Verb RunAs` 提权（UAC）或管理员终端执行。
+- **计划任务运行时长限制（2026-12-24 踩坑修复）**：`CivilWarStats-Server` 必须保持 `ExecutionTimeLimit = PT0S`（不限时长）。PowerShell `New-ScheduledTaskSettingsSet` 默认给的是 `PT72H`，任务连续运行满 72 小时会被系统强制结束（守护 PowerShell 与 node 同时退出、无 exited 日志），表现为 `tailscale`/Funnel 正常但 8080 无监听、公网 502。修改任务设置时必须显式设 `PT0S`（并保持 `StartWhenAvailable=True`、`DisallowStartIfOnBatteries=False`、`StopIfGoingOnBatteries=False`）。故障时以管理员权限执行 `schtasks /Run /TN "CivilWarStats-Server"` 可立即恢复。
 - **PATH 问题**：当前工具环境的 PowerShell 不识别 `git`、`schtasks`、`curl.exe`、`cmdkey` 等命令，需用绝对路径：`C:\Program Files\Git\cmd\git.exe`、`C:\Windows\System32\schtasks.exe`、`C:\Windows\System32\curl.exe`。
 - **公网固定地址**：`https://civilwar-pc.tail75ab77.ts.net`（节点 `civilwar-pc`，Funnel 映射到 `127.0.0.1:8080`）。不要把节点改回 `civilwar` 或换主机名（会导致公网地址变化）；Funnel 只暴露 8080 一个端口，HTTPS 由 Tailscale 提供。
 - **生产库数据**：`web/data/civilwar.db` 由用户自行恢复备份维护；任何测试/验证不得写入生产库，也不要用旧备份覆盖生产库（除非用户明确要求恢复）。`web/data` 的备份文件（`civilwar-before-restore-*`）不要删除。
@@ -195,6 +196,7 @@ npm run web:dev    # Vite 5173 + API 8080
   - 【已作废】旧节点 `civilwar`（`https://civilwar.tail75ab77.ts.net`）及其 `CivilWarStats-Watchdog` / `web/watchdog.ps1`（写死旧域名与旧任务名，目录 `C:\ProgramData\civilwar` 已不存在，任务当前未运行/未安装）→ 当前节点 `civilwar-pc`，由计划任务 `CivilWarStats-Server` + `start-web.ps1` 负责服务守护。
   - 选择 Tailscale Funnel 的原因：家宽无公网 IP 也能拿固定 HTTPS 域名，重启不变，不需要备案与证书，只暴露一个端口。
 - **启动守护**：早期计划任务以登录用户身份运行，后改为 `SYSTEM` + `AtStartup`，使电脑重启未登录时朋友也能访问；`start-web.ps1` 自带 5 秒循环重启，node 崩溃自动拉起；日志落 `logs/`。
+  - 2026-12-24 踩坑：建任务时 `ExecutionTimeLimit` 未显式设置，用了 PowerShell 默认 `PT72H`，任务跑满 72 小时后被系统终止导致公网 502（Tailscale/Funnel 正常、本机 8080 无监听）；已改为 `PT0S` 并通过重启任务验证。`powercfg` 当前卓越性能方案下交流电睡眠/休眠超时均为 0（不休眠）。
 - **服务端性能与安全优化（2.0 后期至 2.1）**：
   - 选手详情只回传必要字段并启用 gzip（手机端切换选手加速）；`/assets` 长缓存 + `index.html` no-cache。
   - 读多写少查询加 15 秒内存缓存（`overview`/`ranking`/`playerDetail`），写操作后立即 `invalidateDbCache()`，避免看到旧数据。
@@ -252,7 +254,7 @@ npm run web:dev    # Vite 5173 + API 8080
 - **管理员账号**：临时总管理员 `admin`（历史曾重置密码，之后用户恢复过备份并可能改过密码，当前密码未知、不要写进代码或文档）。总管理员唯一规则由 `ensureSingleSuper` 保证（优先 `levi6y`）。
 - **运维注意**：
   - 服务以 `SYSTEM` 运行，维护终端非管理员时结束 8080 进程/操作计划任务需 UAC 提权；`start-web.ps1` 会自动拉起，但 `start-web.ps1` 修改后需重启任务才生效。
-  - 公网不可达排查顺序：本机 `http://127.0.0.1:8080/api/health` → `tailscale status --json`（节点 `civilwar-pc`）→ `tailscale funnel status`（Funnel on + `civilwar-pc.tail75ab77.ts.net` → `127.0.0.1:8080`）；均正常再看 Tailscale 服务状态。当前没有看门狗任务，`web/watchdog.ps1` 为旧遗留脚本，勿直接拿来用（写死旧域名/旧任务名）。
+  - 公网不可达排查顺序：本机 `http://127.0.0.1:8080/api/health` → 若 8080 无监听先看 `logs/service.log`/进程，多为计划任务被停（含历史上默认 72h `ExecutionTimeLimit` 的坑，现已设 `PT0S`），管理员权限 `schtasks /Run /TN "CivilWarStats-Server"` 重启；本机正常再看 `tailscale status --json`（节点 `civilwar-pc`）→ `tailscale funnel status`（Funnel on + `civilwar-pc.tail75ab77.ts.net` → `127.0.0.1:8080`）。当前没有看门狗任务，`web/watchdog.ps1` 为旧遗留脚本，勿直接拿来用（写死旧域名/旧任务名）。
   - `web/tunnel-run.ps1`、`web/watchdog.ps1` 为旧公网方案遗留文件，若后续清理请先确认不被计划任务引用。
 - **小遗留**：`/api/config` 返回的 `version` 默认仍写死 `2.0.0`（与 `package.json` 2.1.0 不一致，除非设置 `APP_VERSION`）；`web/README.md` 中 Tailscale 示例主机名是旧的 `civilwar`。
 - **性能/体验后续可关注**：4.0 标定 `readV4Rows` 从公共 `score_detail` 读取 9 项原始值（依赖公共列为当前主模型的 4.0 detail）；若未来新增第三套模型，需要重新审视 `writeDetailScores` 公共列与标定读取的耦合。生产库无定时自动备份（只有总管理员手动完整备份），可考虑定期备份提醒。
