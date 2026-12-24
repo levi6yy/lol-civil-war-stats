@@ -7,7 +7,7 @@
 > 3. 每次完成本项目的维护 / 修改 / bug 修复后：产生了新约定、变更了旧规则或发现了新坑 → 更新本文件；没有新增重要约定则不改。
 > 4. 只保留稳定有效的信息；废弃、被推翻的旧方案标注【已作废】但不要删除，避免再次复用。
 >
-> 最近整理：2026-12-24（代码基线：main @ d40024f + 编辑对局改 ID/绑定 改动）
+> 最近整理：2026-12-24（代码基线：main @ deefbb1 + OCR 每队 5 人上限修复）
 
 ---
 
@@ -182,6 +182,9 @@ npm run web:dev    # Vite 5173 + API 8080
 - **生产库数据**：`web/data/civilwar.db` 由用户自行恢复备份维护；任何测试/验证不得写入生产库，也不要用旧备份覆盖生产库（除非用户明确要求恢复）。`web/data` 的备份文件（`civilwar-before-restore-*`）不要删除。
 - **Git**：仓库根在 `D:\lol-civil-war-stats`，remote `origin` = `https://github.com/levi6yy/lol-civil-war-stats.git`，分支 `main`；`.gitignore` 已排除 `node_modules/`、`dist/`、`logs/`、`web/data/`、`web/public/`、`ocr/models/*.onnx`、`*.tar.gz`、`shots/` 等。**永远不要提交 `web/data` 或任何密钥/账号文件**。当前机器 Git 用户配置 `levi6yy <levi6yy@users.noreply.github.com>`（仓库级）。
 
+### 9. OCR 截图解析约束（2026-12-24 新增）
+- **每队最多 5 名选手**：`electron/parser.js` 的 `parseScreenshot` 每个阵营（败方/胜方）最多输出 5 行。名字下方成就/图标被 OCR 成独立小行（如 `x4神`）时，必须按「紧贴上一名选手、无 `#`/`＃` 尾号、没有任何数值列、文本简短」过滤；过滤后若仍超过 5 行，按字段完整度只保留 5 行。不要为了“兼容更多行”放宽或移除该上限。
+
 ---
 
 ## 【历史决策与原因】
@@ -231,6 +234,7 @@ npm run web:dev    # Vite 5173 + API 8080
   - 默认按以下取舍实现（用户未明确反对，保留为当前约定）：改走旧 ID 后若旧 ID 全库无对局自动清理空账号（避免留错号；若用户希望保留旧账号需先确认再改）；编辑页清空「选手（可选）」即解绑该账号（账号级全局生效）；同局最终 ID 不得重复、不得为空。
   - 需要赛季权限的校验沿用现有 `canManageSeason` + `seasonTargetsOf('saveMatchEdit')`（原赛季 + 目标赛季），无需改权限表。
 - 录入页（`ImportView`）三条路：截图 OCR、粘贴 AI 文字、手工填写；`ai-prompt.js` 给 AI 的提取提示词（要求只输出纯文本竖线表格、不写 `#尾号`、数字不带单位、缺项留空）。`text-parser.js` 宽容解析 markdown 表格/全角/k/万/缺列/乱序。`parser.js` 做截图列解析与双图对齐、缺列反推、插眼单数字多裁剪投票（commit `c4729ef`）。
+- **OCR 单队 6 人 bug（2026-12-24）**：结算截图里「芝士睡了#34990」名字下方的成就图标行被 OCR 识别为低置信度 `x4神`，它含数字/字母绕过旧噪声过滤，又被单独聚成一行（与上一行仅差 ~17px，正常选手行距 ~69px），最终在基础图和高阶图都变成第 6 名选手（无任何数值列）。修复：① `parseScreenshot` 用相邻候选行距中位数 `step`，过滤紧贴上一行（间距 `< 0.6 × step`）、无 `#`/`＃`、无任何数值字段、文本 ≤6 字的子行；② 每队硬上限 5 人，超出时优先保留数据完整（再按带 `#`、行序）的 5 行。验证：用户反馈的两张生产上传图完整 `parseScreenshot → collectMissingCells → 补识别 → mergeParsed` 后 5+5=10 人、无缺字段警告；此前 3 组上传截图回归均为 5+5；合成噪声行用例验证 5 人上限。
 - 英雄库：`electron/champions-data.js` 补齐国服 173 名英雄与别名，`syncChampionLibrary()` 增量同步；`champion-positions.js` / `champion-classes.js` 提供位置与坦克/刺客分类用于评分微调；头像库 `英雄头像/`（173 张 PNG + 1 个其他文件）。
 - 历史决策记录（commit 摘要）：对局列表可直接改赛季并自动登记；冻结表头/选手列用实色背景消除透明重叠（commit `20cc1b9`）；对局列表支持分页；录入默认选中第一个赛季；`previewMetrics` 用于录入页试算但不入库。
 

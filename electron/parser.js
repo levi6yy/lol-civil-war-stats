@@ -285,11 +285,16 @@ function parseScreenshot(ocrResult) {
 
   // 每个阵营解析选手行
   const players = []
+  const MAX_TEAM_PLAYERS = 5
+  const dataFieldCount = (p) =>
+    ['kills', 'deaths', 'assists', 'gold', 'damage', 'damage_taken', 'participation', 'ward', 'score'].filter(
+      (k) => p[k] != null
+    ).length
   for (const sec of sections) {
     const cols = sec.headerCols
     const numericCols = cols.filter((c) => NUMERIC_KEYS.includes(c.key))
     const firstColX = numericCols.length ? Math.min(...numericCols.map((c) => c.x)) : imgW * 0.62
-    let order = 0
+    const candidates = []
     for (const r of sec.rows) {
       // 选手名字块：位于数值列左侧、且较长
       const nameBlocks = r.blocks.filter(
@@ -331,7 +336,7 @@ function parseScreenshot(ocrResult) {
       const rec = {
         team: sec.team,
         is_win: sec.team === 'blue' ? 1 : 0,
-        order: order++,
+        order: 0,
         name_text: nameText,
         raw: cell.raw,
         kills: kda ? kda.kills : null,
@@ -345,8 +350,51 @@ function parseScreenshot(ocrResult) {
         score: cell.raw.score ? parseScore(cell.raw.score) : null,
         rowY: r.y
       }
-      players.push(rec)
+      candidates.push(rec)
     }
+
+    // 名字下方的成就标签（例如头像旁「4 神」被 OCR 成 x4神）偶尔会独自聚成一行。
+    // 它紧贴上一名选手、没有 #尾号、也没有任何数值列，按「子行」过滤掉。
+    const gaps = []
+    for (let i = 1; i < candidates.length; i++) {
+      const d = candidates[i].rowY - candidates[i - 1].rowY
+      if (d > 0) gaps.push(d)
+    }
+    gaps.sort((a, b) => a - b)
+    const step = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 0
+    const filtered = []
+    for (const p of candidates) {
+      const prevY = filtered.length ? filtered[filtered.length - 1].rowY : null
+      const textLen = p.name_text.replace(/\s+/g, '').length
+      const isSubRow =
+        step > 0 &&
+        prevY != null &&
+        p.rowY - prevY < step * 0.6 &&
+        !/[#＃]/.test(p.name_text) &&
+        textLen <= 6 &&
+        dataFieldCount(p) === 0
+      if (isSubRow) continue
+      filtered.push(p)
+    }
+
+    // 英雄联盟每队只有 5 人：解析结果超出时只保留数据最完整的 5 行（防止噪声行挤掉真人）
+    let kept = filtered
+    if (kept.length > MAX_TEAM_PLAYERS) {
+      kept = [...kept]
+        .sort((a, b) => {
+          const diff = dataFieldCount(b) - dataFieldCount(a)
+          if (diff) return diff
+          const tagDiff = (/[#＃]/.test(b.name_text) ? 1 : 0) - (/[#＃]/.test(a.name_text) ? 1 : 0)
+          if (tagDiff) return tagDiff
+          return a.rowY - b.rowY
+        })
+        .slice(0, MAX_TEAM_PLAYERS)
+        .sort((a, b) => a.rowY - b.rowY)
+    }
+    kept.forEach((p, i) => {
+      p.order = i
+      players.push(p)
+    })
   }
 
   // 姓名解析
