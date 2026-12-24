@@ -940,7 +940,7 @@ function updateMatch({ matchId, ...payload } = {}) {
 }
 
 // ---------------- 单局编辑 ----------------
-// 只更新既有的 match_details 行（不增不删），选手绑定、账号、截图路径都不受影响
+// 只更新既有的 match_details 行（不增不删）；截图路径保留，允许修正选手 ID 与该账号绑定的选手
 function recalcOne(matchId) {
   const m = one('SELECT match_id, duration FROM matches WHERE match_id = ?', [matchId])
   if (!m) return 0
@@ -987,17 +987,78 @@ function saveMatchEdit({ matchId, match = {}, details = [] } = {}) {
       matchId
     ])
 
-    const allowed = new Set(
-      all('SELECT detail_id FROM match_details WHERE match_id = ?', [matchId]).map((r) => Number(r.detail_id))
+    // 本局现有明细（含当前账号绑定的选手名），用来判断 ID / 绑定是否变化
+    const currentRows = all(
+      `SELECT d.detail_id, d.player_id, pr.person_name
+       FROM match_details d
+       LEFT JOIN players p ON p.player_id = d.player_id
+       LEFT JOIN persons pr ON pr.person_id = p.person_id
+       WHERE d.match_id = ?`,
+      [matchId]
     )
+    const currentById = new Map(currentRows.map((r) => [Number(r.detail_id), r]))
+
+    // 先整理每行的最终选手 ID 与绑定，统一校验非空、同局不重复
+    const edits = []
+    const finalPids = new Map()
+    const seenDetail = new Set()
     for (const d of details) {
       const id = Number(d.detail_id)
-      if (!allowed.has(id)) continue
+      const cur = currentById.get(id)
+      if (!cur || seenDetail.has(id)) continue
+      seenDetail.add(id)
+      const hasPid = d.player_id !== undefined && d.player_id !== null
+      const pid = hasPid ? String(d.player_id).trim() : String(cur.player_id || '').trim()
+      if (!pid) throw new Error('选手 ID 不能为空')
+      if (!finalPids.has(pid)) finalPids.set(pid, [])
+      finalPids.get(pid).push(id)
+      edits.push({
+        detail: d,
+        id,
+        oldPid: cur.player_id,
+        pid,
+        oldPerson: cur.person_name || '',
+        hasPerson: d.person_name !== undefined && d.person_name !== null,
+        personName: d.person_name == null ? '' : String(d.person_name).trim()
+      })
+    }
+    // 本次未提交的行沿用原 ID，也纳入重复校验
+    for (const cur of currentRows) {
+      const id = Number(cur.detail_id)
+      if (seenDetail.has(id)) continue
+      const pid = String(cur.player_id || '').trim()
+      if (!finalPids.has(pid)) finalPids.set(pid, [])
+      finalPids.get(pid).push(id)
+    }
+    for (const [pid, ids] of finalPids) {
+      if (ids.length > 1) throw new Error(`本局有两名选手使用了相同的选手 ID：${pid}`)
+    }
+
+    const changedOldPids = new Set()
+    for (const e of edits) {
+      const d = e.detail
+      if (e.pid !== e.oldPid) {
+        if (e.oldPid) changedOldPids.add(e.oldPid)
+        const now = nowStr()
+        const exist = one('SELECT player_id FROM players WHERE player_id = ?', [e.pid])
+        if (!exist) {
+          run('INSERT INTO players (player_id, display_name, tag, create_time, last_seen) VALUES (?,?,?,?,?)', [
+            e.pid,
+            e.pid,
+            '',
+            now,
+            now
+          ])
+        } else {
+          run('UPDATE players SET last_seen = ? WHERE player_id = ?', [now, e.pid])
+        }
+      }
       run(
-        `UPDATE match_details SET champion_name=?, position=?, is_win=?, is_mvp=?, kills=?, deaths=?,
+        `UPDATE match_details SET player_id=?, champion_name=?, position=?, is_win=?, is_mvp=?, kills=?, deaths=?,
            assists=?, gold=?, damage=?, damage_taken=?, team_participation=?, ward_placed=?
          WHERE detail_id=?`,
         [
+          e.pid,
           d.champion_name || null,
           d.position || null,
           d.is_win ? 1 : 0,
@@ -1010,9 +1071,24 @@ function saveMatchEdit({ matchId, match = {}, details = [] } = {}) {
           numOrNull(d.damage_taken),
           numOrNull(d.team_participation),
           numOrNull(d.ward_placed),
-          id
+          e.id
         ]
       )
+      // 选手绑定（账号 → 选手，全局生效）：选了人就绑定/改绑；主动清空则解绑
+      if (e.hasPerson) {
+        if (e.personName) {
+          const personId = ensurePersonByName(e.personName)
+          if (personId) run('UPDATE players SET person_id = ? WHERE player_id = ?', [personId, e.pid])
+        } else if (e.pid === e.oldPid || e.oldPerson) {
+          run('UPDATE players SET person_id = NULL WHERE player_id = ?', [e.pid])
+        }
+      }
+    }
+
+    // 改 ID 后，旧 ID 若已经没有任何对局，顺手清掉这个空账号，避免留下错号
+    for (const oldPid of changedOldPids) {
+      const still = one('SELECT 1 AS x FROM match_details WHERE player_id = ? LIMIT 1', [oldPid])
+      if (!still) run('DELETE FROM players WHERE player_id = ?', [oldPid])
     }
 
     // 顶部比分按本局各阵营击杀合计同步，避免与明细不一致

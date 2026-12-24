@@ -401,7 +401,7 @@
       </div>
     </el-drawer>
 
-    <el-dialog v-model="editOpen" title="编辑对局" width="min(1180px, 94vw)" top="5vh" destroy-on-close>
+    <el-dialog v-model="editOpen" title="编辑对局" width="min(1320px, 96vw)" top="5vh" destroy-on-close>
       <div style="display: flex; gap: 12px; flex-wrap: wrap; align-items: center; margin-bottom: 12px">
         <div>
           <div class="muted" style="font-size: 11.5px; margin-bottom: 4px">对局时间</div>
@@ -432,12 +432,25 @@
             </el-select>
           </template>
         </el-table-column>
-        <el-table-column label="选手 / 账号" width="150">
+        <el-table-column label="选手 ID" width="152">
           <template #default="{ row }">
-            <span style="font-weight: 600">{{ row.name || row.player_id }}</span>
-            <div v-if="row.player_id && row.name !== row.player_id" class="muted" style="font-size: 10.5px">
-              {{ row.player_id }}
-            </div>
+            <el-input v-model="row.player_id" size="small" placeholder="选手名" />
+          </template>
+        </el-table-column>
+        <el-table-column label="选手（可选）" width="132">
+          <template #default="{ row }">
+            <el-select
+              v-model="row.person_name"
+              size="small"
+              filterable
+              clearable
+              allow-create
+              default-first-option
+              placeholder="绑定到谁"
+              style="width: 100%"
+            >
+              <el-option v-for="n in personNames" :key="n" :label="n" :value="n" />
+            </el-select>
           </template>
         </el-table-column>
         <el-table-column label="英雄" width="150">
@@ -496,7 +509,7 @@
       </el-table>
 
       <div class="muted" style="font-size: 11.5px; margin-top: 8px">
-        顶部比分会在保存时按两队击杀合计自动同步；只改已有记录，不会新增或删除选手，选手绑定与截图都保留。
+        顶部比分会在保存时按两队击杀合计自动同步；只改已有记录，不会新增或删除本局选手。修改选手 ID 会把本局记录移到该 ID 名下（旧 ID 没有其他对局时会自动清理）；选手绑定对该账号的所有对局生效。
       </div>
 
       <template #footer>
@@ -749,6 +762,16 @@ async function commitSeason(row) {
 const editRows = ref([])
 const editMeta = ref({ match_time: '', duration: 0, season: '', notes: '' })
 const saving = ref(false)
+const personNames = ref([])
+
+async function loadPersonNames() {
+  try {
+    const persons = await db('listPersons')
+    personNames.value = (persons || []).map((p) => p.person_name)
+  } catch (e) {
+    personNames.value = []
+  }
+}
 
 function openEdit() {
   if (!detail.value) return
@@ -756,6 +779,7 @@ function openEdit() {
     ElMessage.warning('没有该赛季的管理权限')
     return
   }
+  loadPersonNames()
   const m = detail.value.match
   editMeta.value = {
     match_time: m.match_time || '',
@@ -766,7 +790,7 @@ function openEdit() {
   editRows.value = (detail.value.details || []).map((d) => ({
     detail_id: d.detail_id,
     player_id: d.player_id,
-    name: d.name || d.display_name || d.player_id,
+    person_name: d.person_name || '',
     champion_name: d.champion_name || '',
     position: d.position || '',
     is_win: d.is_win ? 1 : 0,
@@ -793,6 +817,17 @@ function toggleMvp(row, checked) {
 
 async function saveEdit() {
   if (!detail.value) return
+  const ids = editRows.value.map((r) => String(r.player_id || '').trim())
+  if (ids.some((v) => !v)) {
+    ElMessage.warning('有选手 ID 为空，请填写')
+    return
+  }
+  const seen = new Set()
+  const dup = ids.find((v) => (seen.has(v) ? true : (seen.add(v), false)))
+  if (dup) {
+    ElMessage.warning(`本局有两名选手使用了相同的选手 ID：${dup}`)
+    return
+  }
   saving.value = true
   try {
     // 用普通对象（不能直接把 ref 里的 Proxy 丢给 IPC，会报 could not be cloned）
@@ -806,6 +841,8 @@ async function saveEdit() {
       },
       details: editRows.value.map((r) => ({
         detail_id: r.detail_id,
+        player_id: String(r.player_id).trim(),
+        person_name: String(r.person_name || '').trim(),
         champion_name: r.champion_name || '',
         position: r.position || '',
         is_win: r.is_win ? 1 : 0,
@@ -824,6 +861,7 @@ async function saveEdit() {
     if (res?.ok) {
       detail.value = res.data
       ElMessage.success('已保存，本局评分与排名已重算')
+      editOpen.value = false
       emit('changed')
       await load()
     } else {
@@ -833,7 +871,6 @@ async function saveEdit() {
     ElMessage.error('保存失败：' + (e?.message || e))
   } finally {
     saving.value = false
-    editOpen.value = false
   }
 }
 
